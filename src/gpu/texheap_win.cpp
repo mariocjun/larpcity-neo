@@ -4,10 +4,13 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include <algorithm>
 #include <atomic>
 #include <format>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #pragma warning(push, 0)
 #include "D3D12MemAlloc.h"
@@ -16,6 +19,7 @@
 #include "larp/core/log.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/mips.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/resource.h"
 
 namespace larp::gpu::texheap {
@@ -32,6 +36,7 @@ namespace {
 constexpr std::string_view kModule = "larp_gpu::texheap";
 
 TexheapHooks g_hooks;
+neo::Switch g_compact_switch{0};
 
 // --- The layer's use of the allocator (the release's d3d12ma/shim.cpp) ---
 
@@ -87,7 +92,78 @@ struct Heaps {
   D3D12MA::Pool* pools[4] = {};
   u64 block = 0;
   bool shared = false;
+  std::mutex lock;
+  struct Held {
+    u64 taken = 0;
+    u64 block = 0;
+    int pool = 0;
+  };
+  std::unordered_map<ID3D12Heap*, Held> taken;
 };
+
+u64 pool_block_bytes(const Heaps* heaps, int pool) noexcept {
+  return pool_bytes(pool, heaps->block);
+}
+
+struct Piece final : IUnknown {
+  std::atomic<ULONG> refs{1};
+  Heaps* heaps = nullptr;
+  D3D12MA::Allocation* allocation = nullptr;
+  ID3D12Heap* heap = nullptr;
+  u64 size = 0;
+  int pool = -1;
+
+  Piece(Heaps* h, D3D12MA::Allocation* a, int p) noexcept
+      : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {
+    if (pool >= 0 && heap != nullptr) {
+      const std::lock_guard g(heaps->lock);
+      Heaps::Held& held = heaps->taken[heap];
+      held.taken += size;
+      held.block = pool_block_bytes(heaps, pool);
+      held.pool = pool;
+    }
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+    if (out == nullptr) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown)) {
+      *out = static_cast<IUnknown*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG left = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (left == 0) {
+      if (pool >= 0 && heap != nullptr) {
+        const std::lock_guard g(heaps->lock);
+        const auto it = heaps->taken.find(heap);
+        if (it != heaps->taken.end()) {
+          it->second.taken -= std::min(it->second.taken, size);
+          if (it->second.taken == 0) heaps->taken.erase(it);
+        }
+      }
+      allocation->Release();
+      delete this;
+    }
+    return left;
+  }
+};
+
+Piece* piece_of(ID3D12Resource* texture) noexcept {
+  if (texture == nullptr) return nullptr;
+  IUnknown* held = nullptr;
+  UINT size = sizeof(held);
+  if (FAILED(texture->GetPrivateData(kPiece, &size, &held)) || size != sizeof(held) || held == nullptr) {
+    return nullptr;
+  }
+  return static_cast<Piece*>(held);
+}
 
 constexpr D3D12_HEAP_FLAGS holds(bool target) noexcept {
   return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
@@ -105,28 +181,32 @@ HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, u64 block, Heaps** h
   // A heap is not zeroed at its making: a piece holds what the texture
   // before it held anyway.
   desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
-  Heaps made;
-  made.block = block;
-  HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
-  if (FAILED(hr)) return hr;
-  // Tier 1 forbids targets and ordinary textures in the same heap.
-  made.shared = share_targets(layout(), made.allocator->GetD3D12Options().ResourceHeapTier);
-  for (int i = 0; SUCCEEDED(hr) && i < (packed() ? 4 : 3); ++i) {
-    if (made.shared && i == 1) continue;
-    D3D12MA::POOL_DESC pool = {};
-    pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
-    const auto flags = made.shared && i == 0 ? D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES : holds(i == 1);
-    pool.HeapFlags = flags | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-    pool.BlockSize = pool_bytes(i, block);
-    hr = made.allocator->CreatePool(&pool, &made.pools[i]);
-  }
+  auto* made = new Heaps();
+  made->block = block;
+  HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
   if (FAILED(hr)) {
-    for (D3D12MA::Pool* pool : made.pools)
-      if (pool != nullptr) pool->Release();
-    if (made.allocator != nullptr) made.allocator->Release();
+    delete made;
     return hr;
   }
-  *heaps = new Heaps(made);
+  // Tier 1 forbids targets and ordinary textures in the same heap.
+  made->shared = share_targets(layout(), made->allocator->GetD3D12Options().ResourceHeapTier);
+  for (int i = 0; SUCCEEDED(hr) && i < (packed() ? 4 : 3); ++i) {
+    if (made->shared && i == 1) continue;
+    D3D12MA::POOL_DESC pool = {};
+    pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    const auto flags = made->shared && i == 0 ? D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES : holds(i == 1);
+    pool.HeapFlags = flags | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+    pool.BlockSize = pool_bytes(i, block);
+    hr = made->allocator->CreatePool(&pool, &made->pools[i]);
+  }
+  if (FAILED(hr)) {
+    for (D3D12MA::Pool* pool : made->pools)
+      if (pool != nullptr) pool->Release();
+    if (made->allocator != nullptr) made->allocator->Release();
+    delete made;
+    return hr;
+  }
+  *heaps = made;
   return S_OK;
 }
 
@@ -158,6 +238,16 @@ bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOC
   return false;
 }
 
+HRESULT made_at_piece(ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                      ID3D12Resource** texture) {
+  *texture = nullptr;
+  HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
+                                            __uuidof(ID3D12Resource), reinterpret_cast<void**>(texture));
+  if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(kPiece, piece);
+  detail::finish_placement(*texture, piece, SUCCEEDED(hr));
+  return hr;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and
 // alignment (what the device answered for `desc`) of a heap, of the pool of
 // the textures on 4 KiB with `on_small`; `how` as place_texture's, without
@@ -168,18 +258,19 @@ HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* des
   *texture = nullptr;
   *how = 0;
   const bool target = (desc->Flags & kTargetFlags) != 0;
-  D3D12MA::Allocation* piece = nullptr;
+  D3D12MA::Allocation* allocation = nullptr;
   HRESULT hr;
+  int pool = -1;
   if (info->SizeInBytes > heaps->block) {
     D3D12MA::ALLOCATION_DESC own = {};
     own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
     own.ExtraHeapFlags = holds(target);
     own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-    hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+    hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
     *how = 2;
   } else {
     D3D12MA::ALLOCATION_DESC in = {};
-    const int pool = select_pool(target, on_small, heaps->shared, packed(), info->SizeInBytes);
+    pool = select_pool(target, on_small, heaps->shared, packed(), info->SizeInBytes);
     in.CustomPool = heaps->pools[pool];
     const bool grow = cardmem::may_grow(pool_bytes(pool, heaps->block));
     const auto strategy = compact_heaps() && !heaps->shared
@@ -187,19 +278,15 @@ HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* des
                               : D3D12MA::ALLOCATION_FLAG_NONE;
     in.Flags = grow ? strategy : static_cast<D3D12MA::ALLOCATION_FLAGS>(
                                     strategy | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
-    hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+    hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
     if (FAILED(hr) && !grow) {
       in.Flags = strategy;
-      hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+      hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
       *how = 1;
     }
   }
   if (FAILED(hr)) return hr;
-  hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr,
-                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(texture));
-  if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(kPiece, piece);
-  detail::finish_placement(*texture, piece, SUCCEEDED(hr));
-  return hr;
+  return made_at_piece(device, new Piece(heaps, allocation, pool), desc, state, texture);
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is
@@ -318,6 +405,107 @@ Heaps* allocator(ID3D12Device* device) {
 }  // namespace
 
 u64 block() noexcept { return g_chosen_block.load(std::memory_order_relaxed); }
+
+bool compact_enabled() {
+  return neo::opt_in(g_compact_switch, "LARP_NEO_TEX_COMPACT",
+                     "streamed D3D12MA texture heap compaction with CompactGuard (upstream 2527ad7f)");
+}
+
+u64 block_bytes() noexcept {
+  const Heaps* const heaps = g_allocator.load(std::memory_order_acquire);
+  return heaps != nullptr && heaps->block != 0 ? heaps->block : kBlock;
+}
+
+std::optional<u64> heap_of(ID3D12Resource* texture) {
+  if (g_allocator.load(std::memory_order_acquire) == nullptr) return std::nullopt;
+  Piece* const piece = piece_of(texture);
+  if (piece == nullptr) return std::nullopt;
+  const u64 id = (piece->pool >= 0 && piece->heap != nullptr) ? reinterpret_cast<u64>(piece->heap) : 0;
+  piece->Release();
+  return id != 0 ? std::optional<u64>(id) : std::nullopt;
+}
+
+std::optional<std::pair<std::vector<u64>, u64>> sparse(u64 most_milli, usize cap) {
+  Heaps* const heaps = g_allocator.load(std::memory_order_acquire);
+  if (heaps == nullptr) return std::nullopt;
+  // Sort by occupancy ratio in thousandths so mixed 8 MiB and 32/64 MiB pools
+  // rank sparsest-first fairly.
+  std::vector<std::pair<u64, ID3D12Heap*>> found;
+  u64 elsewhere = 0;
+  {
+    const std::lock_guard g(heaps->lock);
+    for (const auto& [heap, held] : heaps->taken) {
+      if (held.pool == 1) continue;
+      const u64 pblock = held.block != 0 ? held.block : pool_block_bytes(heaps, held.pool);
+      const u64 clamped_taken = std::min(held.taken, pblock);
+      if (is_block_sparse(clamped_taken, pblock, most_milli)) {
+        const u64 ratio_milli = pblock != 0 ? (clamped_taken * 1000) / pblock : 0;
+        found.emplace_back(ratio_milli, heap);
+      } else {
+        elsewhere += pblock - clamped_taken;
+      }
+    }
+  }
+  std::ranges::sort(found, [](const auto& a, const auto& b) {
+    return a.first != b.first ? a.first < b.first : reinterpret_cast<u64>(a.second) < reinterpret_cast<u64>(b.second);
+  });
+  std::vector<u64> out;
+  const usize n = std::min(cap, found.size());
+  out.reserve(n);
+  for (usize i = 0; i < n; ++i) out.push_back(reinterpret_cast<u64>(found[i].second));
+  return std::pair{std::move(out), elsewhere};
+}
+
+std::optional<std::pair<ID3D12Resource*, u64>> relocate(ID3D12Device* device, ID3D12Resource* old,
+                                                        const std::source_location& caller) {
+  if (device == nullptr || old == nullptr) return std::nullopt;
+  Heaps* const heaps = g_allocator.load(std::memory_order_acquire);
+  if (heaps == nullptr) return std::nullopt;
+  Piece* const from = piece_of(old);
+  if (from == nullptr) return std::nullopt;
+  const int pool = from->pool;
+  ID3D12Heap* const old_heap = from->heap;
+  from->Release();
+  if (pool < 0 || pool == 1 || old_heap == nullptr) return std::nullopt;
+
+  const D3D12_RESOURCE_DESC desc = old->GetDesc();
+  if ((desc.Flags & kTargetFlags) != 0) return std::nullopt;
+  const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+  if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return std::nullopt;
+
+  D3D12MA::ALLOCATION_DESC in = {};
+  in.CustomPool = heaps->pools[pool];
+  in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+  D3D12MA::Allocation* allocation = nullptr;
+  if (FAILED(heaps->allocator->AllocateMemory(&in, &info, &allocation)) || allocation == nullptr) return std::nullopt;
+
+  bool denser = false;
+  if (allocation->GetHeap() != old_heap) {
+    const std::lock_guard g(heaps->lock);
+    const auto at = heaps->taken.find(allocation->GetHeap());
+    const auto was = heaps->taken.find(old_heap);
+    const u64 there = at == heaps->taken.end() ? 0 : at->second.taken;
+    const u64 here = was == heaps->taken.end() ? 0 : was->second.taken;
+    denser = there >= here;
+  }
+  if (!denser) {
+    allocation->Release();
+    return std::nullopt;
+  }
+  const u64 size = allocation->GetSize();
+  ID3D12Resource* made_tex = nullptr;
+  if (FAILED(made_at_piece(device, new Piece(heaps, allocation, pool), &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                           &made_tex)) ||
+      made_tex == nullptr) {
+    return std::nullopt;
+  }
+  if (g_hooks.made_at != nullptr) g_hooks.made_at("texture moved to a fuller heap", size, caller);
+  return std::pair{made_tex, size};
+}
+
+namespace detail {
+void reset_compact_switch() noexcept { g_compact_switch.store(0, std::memory_order_relaxed); }
+}  // namespace detail
 
 void set_texheap_hooks(const TexheapHooks& hooks) noexcept { g_hooks = hooks; }
 const TexheapHooks& texheap_hooks() noexcept { return g_hooks; }

@@ -32,6 +32,8 @@
 #include <array>
 #include <optional>
 #include <source_location>
+#include <utility>
+#include <vector>
 
 #include "larp/core/base.h"
 
@@ -59,6 +61,43 @@ inline constexpr u64 kSmallCard = u64{10} << 30;
 // larger ones. These and the 4 KiB placement pool use smaller heaps.
 inline constexpr u64 kPackedBlock = u64{8} << 20;
 bool packed() noexcept;
+
+inline constexpr u64 kCompactSlackBlocks = 3;
+
+// Z3-verified overflow-free stranded-space predicate (exact match to arbitrary
+// precision `free >= 3 * block && 4 * free >= heaps` across all 2^192 u64 inputs).
+[[nodiscard]] constexpr bool compaction_wanted(u64 heaps, u64 taken, u64 block) noexcept {
+  const u64 free_bytes = heaps > taken ? heaps - taken : 0;
+  const u64 quarter_ceil = (heaps >> 2) + ((heaps & 3) != 0 ? 1 : 0);
+  return block != 0 && (free_bytes / kCompactSlackBlocks) >= block && free_bytes >= quarter_ceil;
+}
+
+// Z3-verified per-pool block sparsity predicate (prevents 8 MiB packed blocks
+// under LARP_TEXTURE_PACK=1 from being falsely classified against 32/64 MiB blocks).
+[[nodiscard]] constexpr bool is_block_sparse(u64 taken, u64 pool_block, u64 most_milli) noexcept {
+  return pool_block != 0 && taken <= pool_block && (taken * 1000 <= pool_block * most_milli);
+}
+
+// Opt-in Neo switch LARP_NEO_TEX_COMPACT=1 (default off; upstream 2527ad7f + CompactGuard).
+[[nodiscard]] bool compact_enabled();
+
+// Active main pool block size in bytes.
+[[nodiscard]] u64 block_bytes() noexcept;
+
+// Non-zero pool heap identifier where `texture` resides; nullopt for committed
+// single-texture heaps or resources not placed here.
+[[nodiscard]] std::optional<u64> heap_of(ID3D12Resource* texture);
+
+// Non-target pool heaps holding at most `most_milli` thousandths of their pool's
+// block size (sparsest first, up to `cap`), paired with total free bytes across
+// denser non-target heaps.
+[[nodiscard]] std::optional<std::pair<std::vector<u64>, u64>> sparse(u64 most_milli, usize cap);
+
+// Places a new texture with `old`'s description in COPY_DEST inside an existing
+// denser heap of the same pool (NEVER_ALLOCATE; never creates a new block).
+[[nodiscard]] std::optional<std::pair<ID3D12Resource*, u64>> relocate(
+    ID3D12Device* device, ID3D12Resource* old,
+    const std::source_location& caller = std::source_location::current());
 
 // A host texture of `desc` (the host's layout) in `state`
 // (D3D12_RESOURCE_STATES), placed in a piece of a heap of the allocator's.
@@ -99,5 +138,9 @@ void set_texheap_hooks(const TexheapHooks& hooks) noexcept;
 
 // Fills texheap's entries of the resource and mips hook tables.
 void install();
+
+namespace detail {
+void reset_compact_switch() noexcept;
+}  // namespace detail
 
 }  // namespace larp::gpu::texheap

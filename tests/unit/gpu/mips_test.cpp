@@ -21,6 +21,7 @@
 #include "larp/gpu/neo.h"
 #include "larp/gpu/neo_card.h"
 #include "larp/gpu/texevents.h"
+#include "larp/gpu/texheap.h"
 
 using namespace larp;
 namespace mp = larp::gpu::mips;
@@ -666,4 +667,161 @@ TEST(gpu_mips_s3fifo_switch_protects_reused_and_ghost_graduated_mips_from_scan_b
   CK(s3.w_after_squeeze && s3.g_after_squeeze);
 
   without_host();
+}
+
+TEST(gpu_mips_compaction_wanted_packed_witnesses_and_compact_guard) {
+  namespace th = larp::gpu::texheap;
+  constexpr u64 kB = u64{32} << 20;
+
+  // Compile-time proofs of Z3 FIX6 & FIX7 invariants + witnesses:
+  static_assert(!th::compaction_wanted(20 * kB, 20 * kB, kB));
+  static_assert(!th::compaction_wanted(20 * kB, 19 * kB, kB));
+  static_assert(th::compaction_wanted(37 * kB, 16 * kB, kB));
+  static_assert(!th::compaction_wanted(40 * kB, 37 * kB, kB));
+  static_assert(!th::compaction_wanted(0, 0, kB));
+  static_assert(!th::compaction_wanted(10 * kB, 0, 0));
+  // Z3 BUG6 u64 wraparound witness (`blk=8192, heaps=11541129904226213888, taken=4759505462452289536`):
+  // exact math has `free = 6781624441773924352`, `4 * free = 27126497767095697408 >= heaps` (true!),
+  // whereas raw `free * 4` wrapped modulo 2^64 to `8679753693386145792 < heaps` (false!).
+  static_assert(th::compaction_wanted(11541129904226213888ULL, 4759505462452289536ULL, 8192ULL));
+
+  // Z3 BUG7 witness: 100%-full 8 MiB packed block must NOT be classified sparse at 50% (500 milli):
+  static_assert(!th::is_block_sparse(th::kPackedBlock, th::kPackedBlock, 500));
+  static_assert(th::is_block_sparse(th::kPackedBlock / 2, th::kPackedBlock, 500));
+  static_assert(!th::is_block_sparse((th::kPackedBlock / 2) + 1, th::kPackedBlock, 500));
+
+  // CompactGuard plateau detection, cooldown entry, and early wake on shrink or 2-block free surge:
+  md::CompactGuard g{};
+  const u64 pooled = 30 * kB;
+  const u64 taken = 20 * kB;
+  CK(g.may_run(10, pooled, taken, kB));
+  // Anchor plateau at frame 10 with 32 MiB moved:
+  CK(!g.observe_pass(10, pooled, taken, 12, kB, 0));
+  // Before settle frames (frame 15 < 10 + 6), even +32 MiB does not enter cooldown yet:
+  CK(!g.observe_pass(15, pooled, taken, 12, kB, 0));
+  // At frame 16 (>= 10 + 6), futile_bytes >= 64 MiB on non-shrinking plateau enters 300-frame cooldown:
+  CK(g.observe_pass(16, pooled, taken, 1, 4096, 0));
+  CK(!g.may_run(17, pooled, taken, kB));
+  CK(!g.may_run(315, pooled, taken, kB));
+  // Early wake when a heap actually frees (`pooled < window_pooled`):
+  CK(g.may_run(50, pooled - kB, taken, kB));
+
+  // Refused-passes cooldown & early wake on 2-block free surge:
+  md::CompactGuard g2{};
+  CK(g2.may_run(100, pooled, taken, kB));
+  CK(!g2.observe_pass(100, pooled, taken, 0, 0, 4));  // 1st refused pass
+  for (u32 step = 1; step < 5; ++step) {
+    CK(!g2.observe_pass(100 + step, pooled, taken, 0, 0, 4));
+  }
+  // 6th refused pass at frame 106 (>= 100 + 6) enters cooldown:
+  CK(g2.observe_pass(106, pooled, taken, 0, 0, 4));
+  CK(!g2.may_run(120, pooled, taken, kB));
+  // 2-block free surge (`taken` drops by 2 * kB) wakes early:
+  CK(g2.may_run(121, pooled, taken - 2 * kB, kB));
+
+  // Live D3D12MA Piece tracking, sparse(), and relocate() into denser heap:
+  if (host_device()) {
+    const th::TexheapHooks saved_th = th::texheap_hooks();
+    th::TexheapHooks th_hooks;
+    th_hooks.host_device = [] { return g_device; };
+    th::set_texheap_hooks(th_hooks);
+
+    // 2048x2048 RGBA8 = 16 MiB per texture (4 fit in 64 MiB block, 2 fit in 32 MiB block):
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = 2048;
+    d.Height = 2048;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+    std::vector<ID3D12Resource*> fill_a;
+    ID3D12Resource* const first_tex = th::texture(&d, D3D12_RESOURCE_STATE_COMMON);
+    REQUIRE(first_tex != nullptr);
+    const std::optional<u64> heap_a = th::heap_of(first_tex);
+    REQUIRE(heap_a.has_value() && *heap_a != 0);
+    fill_a.push_back(first_tex);
+
+    // Fill heap_a until a second pool block (heap_b) is allocated:
+    ID3D12Resource* b_tex = nullptr;
+    std::optional<u64> heap_b;
+    for (int i = 0; i < 8; ++i) {
+      ID3D12Resource* const t = th::texture(&d, D3D12_RESOURCE_STATE_COMMON);
+      REQUIRE(t != nullptr);
+      const std::optional<u64> hid = th::heap_of(t);
+      REQUIRE(hid.has_value());
+      if (*hid != *heap_a) {
+        b_tex = t;
+        heap_b = hid;
+        break;
+      }
+      fill_a.push_back(t);
+    }
+    REQUIRE(b_tex != nullptr && heap_b.has_value());
+    // Leave room for 1 texture in denser heap_a (e.g. release 1 from heap_a while keeping >=1 so heap_a >= heap_b):
+    fill_a.back()->Release();
+    fill_a.pop_back();
+    REQUIRE(!fill_a.empty());
+
+    const auto sp = th::sparse(500, 16);
+    REQUIRE(sp.has_value() && !sp->first.empty());
+    // Relocate b_tex out of sparser heap_b into denser heap_a without allocating a new block:
+    const auto moved = th::relocate(g_device, b_tex);
+    REQUIRE(moved.has_value() && moved->first != nullptr && moved->second > 0);
+    CK(th::heap_of(moved->first) == heap_a);
+
+    // Regression test for mips_send consumer path: Hosted::moved() wraps an already-allocated
+    // D3D12 placed texture, so calling Hosted::texture(Maker::Drain) MUST NOT fire once_ again.
+    static u32 s_extra_allocs = 0;
+    static u32 s_retired_relocated = 0;
+    static ID3D12Resource* s_expected_relocated = nullptr;
+    s_extra_allocs = 0;
+    s_retired_relocated = 0;
+    s_expected_relocated = moved->first;
+    rs::ResourceHooks rh;
+    rh.host_device = [] { return g_device; };
+    rh.texheap_texture = [](const rs::ResourceDesc* desc, u32 state) -> ID3D12Resource* {
+      ++s_extra_allocs;
+      D3D12_HEAP_PROPERTIES heap{};
+      heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+      ID3D12Resource* made = nullptr;
+      const HRESULT hr = g_device->CreateCommittedResource(
+          &heap, D3D12_HEAP_FLAG_NONE, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc),
+          static_cast<D3D12_RESOURCE_STATES>(state), nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&made));
+      return SUCCEEDED(hr) ? made : nullptr;
+    };
+    rs::set_resource_hooks(rh);
+    tx::TexeventsHooks txh;
+    txh.host_device = [] { return g_device; };
+    txh.host_retire = [](ID3D12Resource* tex) {
+      if (tex == s_expected_relocated) ++s_retired_relocated;
+      tex->Release();
+    };
+    tx::set_texevents_hooks(txh);
+
+    const rs::Words key = rs::placed_desc_key(tex2d(2048, 2048, 28, 1));
+    const auto shape = tx::handle_shape(key, 0);
+    REQUIRE(shape != nullptr);
+    const auto base_hosted = tx::Hosted::for_handle(*shape);
+    REQUIRE(base_hosted != nullptr);
+    {
+      auto next_hosted = base_hosted->moved(s_expected_relocated, moved->second);
+      REQUIRE(next_hosted != nullptr);
+      CK(next_hosted->made() == s_expected_relocated);
+      ID3D12Resource* const drained_tex = next_hosted->texture(tx::Maker::Drain);
+      CK(drained_tex == s_expected_relocated);
+      CK(s_extra_allocs == 0);
+      CK(next_hosted->made() == s_expected_relocated);
+      CK(next_hosted->bytes() == moved->second);
+      CK(!next_hosted->unmade());
+    }
+    CK(s_retired_relocated == 1);
+    without_host();
+
+    b_tex->Release();
+    for (ID3D12Resource* t : fill_a) t->Release();
+    th::set_texheap_hooks(saved_th);
+  }
 }

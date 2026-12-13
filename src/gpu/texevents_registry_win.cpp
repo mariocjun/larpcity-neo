@@ -23,6 +23,7 @@
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/frame.h"
 #include "larp/gpu/texevents.h"
+#include "larp/gpu/texheap.h"
 
 namespace larp::gpu::texevents {
 
@@ -604,7 +605,31 @@ std::shared_ptr<Hosted> Hosted::for_loaded(const Shape& shape) {
   return h;
 }
 
+std::shared_ptr<Hosted> Hosted::moved(ID3D12Resource* texture, u64 bytes) const {
+  const u64 heap_id = texheap::heap_of(texture).value_or(0);
+  g_alive[0].fetch_add(1, kRelaxed);
+  g_alive[1].fetch_add(bytes, kRelaxed);
+  auto& sized = g_alive_by[detail::size_class(bytes)];
+  sized[0].fetch_add(1, kRelaxed);
+  sized[1].fetch_add(bytes, kRelaxed);
+  g_made[kind_].fetch_add(1, kRelaxed);
+  std::shared_ptr<Hosted> h(new Hosted);
+  h->desc_ = desc_;
+  h->title_ = title_;
+  h->texture_ = texture;
+  h->bytes_ = bytes;
+  h->kind_ = kind_;
+  h->rest_ = rest_;
+  h->heap_.store(heap_id, kRelaxed);
+  std::call_once(h->once_, [] {});
+  h->state_.store(2, std::memory_order_release);
+  return h;
+}
+
 ID3D12Resource* Hosted::texture(Maker by) {
+  if (const u32 settled = state_.load(std::memory_order_acquire); settled != 0) {
+    return settled == 2 ? texture_ : nullptr;
+  }
   std::call_once(once_, [&] {
     u32 state = 1;
     ID3D12Device* const dev = device();
@@ -640,6 +665,7 @@ ID3D12Resource* Hosted::texture(Maker by) {
         g_made_by[static_cast<usize>(by)].fetch_add(1, kRelaxed);
         texture_ = texture;
         bytes_ = bytes;
+        heap_.store(texheap::heap_of(texture).value_or(0), kRelaxed);
         state = 2;
       }
     }
