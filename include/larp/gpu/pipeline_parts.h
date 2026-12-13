@@ -367,10 +367,19 @@ struct InPlay {
 };
 // In-play creations from their blob and compiled without one (`in_play`).
 [[nodiscard]] std::pair<InPlay, InPlay> in_play_counts() noexcept;
-// Runs `f` counting the pipelines it creates as in play: made by a title
-// thread that waited for them (make's wait_for).
+// Successful driver calls on this title thread within one make. A live
+// shared pipeline or a failed attempt records no successful driver time.
+struct WaitCreations {
+  u64 loaded = 0, compiled = 0;
+  u64 loaded_us = 0, compiled_us = 0;
+  // Accepted blobs only. A file read may hit the OS cache. The remaining
+  // loads came from this process's pending or retained bytes.
+  u64 file_loads = 0, lookup_us = 0, callback_us = 0, other_scopes = 0;
+};
+// Count all in-play creations and optionally retain the innermost scope's
+// contribution separately. Never infer the latter from global deltas.
 template <class F>
-auto in_play(F&& f);
+auto in_play(F&& f, WaitCreations* sample = nullptr);
 // The entries given to the writer and not written yet; and the most at once
 // since the start.
 [[nodiscard]] u64 queued_writes() noexcept;
@@ -378,7 +387,7 @@ auto in_play(F&& f);
 
 // Appends the title's creations the list on disk lacks, and says so.
 void save_created();
-// Called once a second by the host's sweep: at most every 20 s, when the
+// The host sweep and long pipeline waits share a 20 s interval. When the
 // title created pipelines the list lacks or entries were written since the
 // last time, the writer appends to the list and says the counts.
 void save_soon();
@@ -394,6 +403,24 @@ void end();
 void prepare_host();
 
 namespace detail {
+
+// Submissions and slow pipeline waits may race. Give just one caller a
+// save opportunity per interval. A clean check must not consume it.
+class SaveInterval {
+ public:
+  template <class Dirty, class Queue>
+  void request(u64 now, u64 written, Dirty&& dirty, Queue&& queue) {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    u64 prior = last_.load(relaxed);
+    if (now < prior || now - prior < 20'000) return;
+    if (written == written_.load(relaxed) && !dirty()) return;
+    if (!last_.compare_exchange_strong(prior, now, relaxed)) return;
+    if (queue()) written_.store(written, relaxed);
+  }
+
+ private:
+  std::atomic<u64> last_{0}, written_{0};
+};
 // During an ahead probe, allow live sharing and verified cached creates
 // only. A miss sets passed_over() so mesh and rectangle fallbacks stop.
 class CachedOnly {
@@ -410,8 +437,8 @@ class CachedOnly {
 
 void set_warming(bool warming, bool passed);
 [[nodiscard]] std::pair<bool, bool> warming();
-// Sets whether this thread is in `in_play`; what it was.
-bool set_in_play(bool now) noexcept;
+// Exchange this thread's active scope. Outside an in-play make it is null.
+WaitCreations* set_in_play(WaitCreations* now) noexcept;
 // The entries' folder (entries_dir).
 [[nodiscard]] std::optional<Path> entries();
 
@@ -472,12 +499,13 @@ void reset();
 }  // namespace detail
 
 template <class F>
-auto in_play(F&& f) {
+auto in_play(F&& f, WaitCreations* sample) {
   // Puts the thread's earlier state back, however `f` ends.
+  WaitCreations local;
   struct Restore {
-    bool was;
+    WaitCreations* was;
     ~Restore() { detail::set_in_play(was); }
-  } restore{detail::set_in_play(true)};
+  } restore{detail::set_in_play(sample != nullptr ? sample : &local)};
   return f();
 }
 
@@ -542,8 +570,8 @@ inline constexpr std::array<Words, 25> kTitle = {{
 void prime(ID3D12Device* device);
 // What the name of a blob takes besides its root signature: the places of its
 // samplers. Empty without samplers and where the order does not matter. For a
-// sampler not in kTitle the place is this run's own, and so is the name: a
-// later run never reads the blob. Call before the root signature is made.
+// sampler outside the fully primed table, the place and name belong to this
+// run alone. Call before the root signature is made.
 [[nodiscard]] std::vector<u8> places(ID3D12Device* device, std::span<const shader::emit::StaticSampler> samplers);
 // Whether a name `places` made on this thread since the last call holds this
 // run's own number: its blob is never read in a later run, which must not
@@ -564,20 +592,21 @@ namespace detail {
 inline constexpr u32 kGeneration = 1;
 // This run's number (16 bytes, little-endian: the low and the high half).
 using RunNumber = std::array<u64, 2>;
-// A sampler's place, with this run's number for one not in kTitle.
+// A sampler's place, with this run's number for an unverified place.
 struct Place {
   u32 place = 0;
   std::optional<RunNumber> run;
 };
 // The bytes `places` gives: "sampler places", kGeneration, then each place, followed by this run's number for
-// one not in kTitle. Nothing for no places.
+// an unverified place. Nothing for no places.
 [[nodiscard]] std::vector<u8> encode(std::span<const Place> places);
 // `places` without the device: looks each sampler up in `made` (the samplers made, by place), appends one not
 // there and calls `unlisted` with it to make it, and gives the bytes of encode. `run` is asked only for a sampler
-// whose place is not its index in kTitle.
+// whose place is not verified by the pinned table. Production passes an empty table after a failed prime.
 [[nodiscard]] std::vector<u8> places_in(std::vector<Words>& made, std::span<const Words> samplers,
                                         const std::function<RunNumber()>& run,
-                                        const std::function<void(const Words&)>& unlisted);
+                                        const std::function<void(const Words&)>& unlisted,
+                                        std::span<const Words> pinned = kTitle);
 // `prime` whatever the adapter (the tests' devices).
 void prime_ordered(ID3D12Device* device);
 }  // namespace detail
@@ -851,9 +880,8 @@ void configure_graphics_pipeline_residency(bool keep);
 // set the count back to 0, so a world loaded again gets its first frames' waits again.
 void note_gameplay_frames(u64 frames) noexcept;
 void note_non_gameplay_window() noexcept;
-// Whether the world is loaded: the render phases are built and 120 frames of play were drawn since. Then a
-// non-lasting graphics pipeline not made at its draw is not waited for once (`ready`), and never again with
-// LARP_ASYNC_PIPELINES.
+// The render phases are ready and the meter has observed at least 120 gameplay frames.
+// This gates the optional worker policy. It never changes the explicit wait policy.
 [[nodiscard]] bool world_loaded() noexcept;
 
 // The pixel shaders of the title's decoration bake (draw.rs), by the first
@@ -891,6 +919,27 @@ inline constexpr u64 kPreloadFlushS = 120;
 [[nodiscard]] ProgressPanel progress_panel(u64 made, u64 of, bool loading_cache);
 
 namespace detail {
+// The listing thread can be reading a large catalog while the queue is
+// empty. A whole burst can also start and finish between progress samples.
+struct HoldIdle {
+  using Clock = std::chrono::steady_clock;
+  std::optional<Clock::time_point> since;
+  u64 finished_at_empty = 0;
+
+  [[nodiscard]] bool ready(bool listed, u64 queued, u64 finished, Clock::time_point now,
+                           std::chrono::milliseconds delay) noexcept {
+    if (!listed || queued != 0) {
+      since.reset();
+      return false;
+    }
+    if (!since || finished_at_empty != finished) {
+      since = now;
+      finished_at_empty = finished;
+    }
+    return now - *since >= delay;
+  }
+};
+
 // The queue's lines: the asked-for ones go first, then the compute pipelines
 // (the slowest to make start with every worker free), then the rest; an entry
 // claimed or taken since it was pushed is passed over.
@@ -968,6 +1017,10 @@ auto warm_or_make(bool skip, Describe&& describe, Release&& release, Host&& host
 [[nodiscard]] constexpr bool world_load_may_mark(u64 marked, bool commit_low) noexcept {
   return kept_under_commit_guard(marked < kWorldLoadMax, commit_low);
 }
+// Reserve a world-load slot and request residency under the queue's
+// release lock. The caller has checked the graphics creation window.
+[[nodiscard]] bool mark_world_load(Pending& p, std::atomic<u64>& marked, const std::atomic<bool>& commit_low,
+                                   void (*refresh)());
 // LARP_KEEP_WORLD_LOAD and LARP_QUAD_PREWARM: on only for `1`.
 [[nodiscard]] bool parse_keep_world_load(std::optional<std::string_view> value);
 [[nodiscard]] bool parse_quad_prewarm(std::optional<std::string_view> value);
@@ -1095,12 +1148,22 @@ void set_hold_empty_ms(u32 ms) noexcept;
 // Tests: forgets the pipelines shared by key.
 void forget_shared();
 
-// upstream-open/0208: whether `ready`'s default path drops a draw or dispatch instead of waiting for its pipeline:
-// one not lasting, the world loaded, and the first time (dropped_once) or every time with LARP_ASYNC_PIPELINES
-// (`repeat_opt_in`). NB with LARP_ASYNC_PIPELINES unset the first miss is dropped too, as the patched Rust does.
+// A known address alone cannot keep the title alive during an unlimited
+// pipeline wait. Publish it only after the feeder thread starts.
+template <class Start>
+[[nodiscard]] usize active_heartbeat(usize at, Start&& start) {
+  return at != 0 && start() ? at : 0;
+}
+
+// A native wait request includes the first miss. The Rust comparison
+// exercises its own historical one-miss policy with the same decision.
+enum class MissPolicy : u8 { Wait, Once, Worker };
+[[nodiscard]] constexpr MissPolicy native_miss_policy(bool worker) noexcept {
+  return worker ? MissPolicy::Worker : MissPolicy::Wait;
+}
 [[nodiscard]] constexpr bool should_skip_wait_in_play(bool lasting, bool loaded, bool dropped_once,
-                                                      bool repeat_opt_in) noexcept {
-  return !lasting && loaded && (repeat_opt_in || !dropped_once);
+                                                      MissPolicy policy) noexcept {
+  return !lasting && loaded && (policy == MissPolicy::Worker || (policy == MissPolicy::Once && !dropped_once));
 }
 // LARP_ASYNC_PIPELINES: on for 1, true, yes or on (any case, trimmed).
 [[nodiscard]] bool async_pipelines_asked(std::optional<std::string_view> value);
@@ -1110,7 +1173,7 @@ void forget_world_frames() noexcept;
 
 // make.rs's `ready` over the calls `c` gives: the real ones (pipeline_make_win.cpp) or a test's. `c` has
 // frame(), note_quad(key), note_drawn(key), start(p), wait_budget(), quad_variant_waits(),
-// async_pipelines_opt_in(), waits_for_all(), wait_budgeted(p, frame, budget), wait_for(p, frame), wait(p, frame)
+// miss_policy(), waits_for_all(), wait_budgeted(p, frame, budget), wait_for(p, frame), wait(p, frame)
 // and wait_lasting(p, frame); world_loaded() is the module's. With first_ask(key, made) too (Neo common/0001,
 // pipeline_ahead.h) it is told of each first ask of a graphics pipeline.
 template <class C>
@@ -1131,7 +1194,7 @@ const HostPipeline* ready_with(const std::shared_ptr<Pending>& p, C&& c) {
     c.start(p);
     // Deferring unused graphics at startup must not lose the first draw.
     // This takes precedence over budgeted misses and quad fallback.
-    if (!p->computes() && c.profile_wait()) {
+    if (!p->computes() && c.profile_wait() && c.waits_for_all()) {
       c.wait_for(p, frame);
       const auto* completed = p->made.get();
       return completed ? completed->get() : nullptr;
@@ -1156,16 +1219,9 @@ const HostPipeline* ready_with(const std::shared_ptr<Pending>& p, C&& c) {
         break;
       case BudgetedWait::DefaultPath:
         if (c.waits_for_all()) {
-          // Keep synchronous waits for every compute and skin-bake pipeline
-          // (lasting()) and during initial world load (the phases not built
-          // or < 120 gameplay frames). Once in gameplay, non-lasting graphics
-          // pipelines allow a bounded 1-frame miss (dropped_once, or repeated
-          // async skips when LARP_ASYNC_PIPELINES=1) so background workers
-          // compile them without multi-second driving stalls.
-          const bool l = p->lasting();
-          const bool loaded = world_loaded();
-          const bool dropped = p->dropped_once.load(relaxed);
-          const bool async_ok = should_skip_wait_in_play(l, loaded, dropped, c.async_pipelines_opt_in());
+          // Never skip compute, lasting draws or initial world loading.
+          const bool async_ok = should_skip_wait_in_play(p->lasting(), world_loaded(), p->dropped_once.load(relaxed),
+                                                         c.miss_policy());
           if (async_ok)
             p->dropped_once.store(true, relaxed);
           else

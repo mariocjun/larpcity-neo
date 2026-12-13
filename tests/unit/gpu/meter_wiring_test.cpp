@@ -11,6 +11,7 @@
 #include "larp/gpu/host_meter.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/meter_wiring.h"
+#include "larp/gpu/pipeline_parts.h"
 #include "larp/gpu/resource.h"
 #include "larp/gpu/shadow_copy.h"
 #include "larp/gpu/shadow_lookup.h"
@@ -92,11 +93,28 @@ TEST(gpu_meter_wiring_sides) {
   const gh::MeterCalls& c = gh::meter_calls();
   // With no recording trial, the priority report is silent. The empty copy line says nothing.
   c.side(gh::Side::RecordPriorityLine, 0);
-  c.side(gh::Side::PipelineGameplayFrames, 60);
-  c.side(gh::Side::PipelineNonGameplayWindow, 0);
   c.side(gh::Side::SlotfreeLine, 60);
   c.side(gh::Side::EveryReport, 0);
   CK(true);
+}
+
+// The wired side() feeds the pipeline maker's count of play, as the real one does: without it world_loaded() stays
+// false for the run and no miss in play is ever left to a worker.
+TEST(gpu_meter_wiring_pipeline_gameplay_sides) {
+  namespace make = larp::gpu::pipeline::make;
+  MeterScope scope;
+  const gh::MeterCalls& c = gh::meter_calls();
+  // Three seconds that were not play empty the count, whatever earlier tests left.
+  for (int i = 0; i < 3; ++i) c.side(gh::Side::PipelineNonGameplayWindow, 0);
+  make::detail::set_phases_done(true);
+  CK(!make::world_loaded());
+  c.side(gh::Side::PipelineGameplayFrames, 119);
+  CK(!make::world_loaded());
+  c.side(gh::Side::PipelineGameplayFrames, 1);
+  CK(make::world_loaded());
+  for (int i = 0; i < 3; ++i) c.side(gh::Side::PipelineNonGameplayWindow, 0);
+  CK(!make::world_loaded());
+  make::detail::set_phases_done(false);
 }
 
 TEST(gpu_meter_wiring_copy_line) {

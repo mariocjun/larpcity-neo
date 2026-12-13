@@ -48,16 +48,23 @@ if(WIN32 AND MSVC)
     add_dependencies(launcher_unit launcher_stub)
     add_test(NAME launcher_unit COMMAND launcher_unit)
 
+    add_executable(launcher_zh_cn tests/launcher/zh_cn_test.cpp)
+    target_include_directories(launcher_zh_cn PRIVATE apps/launcher)
+    add_test(NAME launcher_zh_cn COMMAND launcher_zh_cn)
+
     add_test(NAME launcher_parity COMMAND ${CMAKE_COMMAND}
       -DLAUNCHER=$<TARGET_FILE:larp_launcher> -DSTUB=$<TARGET_FILE:launcher_stub>
       -DFIXTURES=${PROJECT_SOURCE_DIR}/tests/launcher/fixtures -DWORK=${PROJECT_BINARY_DIR}/launcher-parity
       -P ${PROJECT_SOURCE_DIR}/tests/launcher/parity.cmake)
-    add_test(NAME launcher_render COMMAND larp_launcher --render-test ${PROJECT_BINARY_DIR}/launcher-render)
+    add_test(NAME launcher_render COMMAND larp_launcher --launcher-language en
+      --render-test ${PROJECT_BINARY_DIR}/launcher-render)
+    add_test(NAME launcher_render_zh_cn COMMAND larp_launcher --launcher-language zh-CN
+      --render-test ${PROJECT_BINARY_DIR}/launcher-render-zh-cn)
 
     # A build that names its targets (the release's: larp, larp_unit, refdiff) and then runs CTest has to
-    # have the three programs these tests start: they are built with larp_unit.
+    # have the launcher programs these tests start: they are built with larp_unit.
     if(TARGET larp_unit)
-      add_dependencies(larp_unit larp_launcher launcher_stub launcher_unit)
+      add_dependencies(larp_unit larp_launcher launcher_stub launcher_unit launcher_zh_cn)
     endif()
   endif()
 endif()

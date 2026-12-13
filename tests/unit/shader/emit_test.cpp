@@ -821,3 +821,44 @@ TEST(emit_legacy_zero_pairs) {
   for (u32 k : {0u, 1u, 0x80000000u, 0x7f800000u, 0x7fc00000u})
     CHECK(build(k, 0, true, false) == build(k, 0, false, false));
 }
+
+// #325 (LiquidChrist). Reuse a floating intrinsic across basic blocks
+// but keep the affected program's integer clamps separate on AMD.
+TEST(emit_amd_integer_call_reuse_across_blocks) {
+  namespace em = larp::shader::emit;
+  struct Restore {
+    em::HostVendor vendor = em::host_vendor();
+    ~Restore() { em::set_host_vendor(vendor); }
+  } restore;
+  em::set_host_vendor(em::HostVendor::Amd);
+  // `name` called in block 0 and again, with the same operands, in block 1 below it (or, with `merged`,
+  // block 1 given block 0's result: what kReuse makes of it).
+  const auto build = [](std::string_view name, bool keep, bool merged) {
+    const larp::shader::emit::by_hash::EnteredHash program(keep ? 0xc1ee'e35d'bc50'a9efull : 1ull);
+    bc::Module m;
+    const auto word = m.int_ty(32), empty = m.void_ty();
+    m.function("main", m.func_ty(empty, {}), std::nullopt, true);
+    const auto input = m.function("input", m.func_ty(word, {}), bc::Attr::NoUnwind, false);
+    const auto output = m.function("output", m.func_ty(empty, {word}), bc::Attr::NoUnwind, false);
+    const auto clamp = m.function(name, m.func_ty(word, {word, word, word}), bc::Attr::ReadNone, false);
+    const usize b0 = m.new_block(), b1 = m.new_block();
+    const auto x = m.call(b0, input, {});
+    const auto umin = m.i32_const(40), limit = m.i32_const(0x1FFFFF);
+    const auto first = m.call(b0, clamp, {umin, x, limit});
+    m.call(b0, output, {first});
+    m.terminate(b0, bc::Term::br(b1));
+    m.call(b1, output, {merged ? first : m.call(b1, clamp, {umin, x, limit})});
+    m.terminate(b1, bc::Term::ret());
+    m.optimise(bc::opt::kModule);
+    return m.write();
+  };
+  for (const std::string_view name : {"dx.op.binary.i32", "dx.op.binary.f32"}) {
+    const auto plain = build(name, false, false);
+    REQUIRE(plain.has_value());
+    CHECK(plain == build(name, false, true));
+  }
+  const auto kept = build("dx.op.binary.i32", true, false);
+  REQUIRE(kept.has_value());
+  CHECK(kept != build("dx.op.binary.i32", false, false));
+  CHECK(build("dx.op.binary.f32", true, false) == build("dx.op.binary.f32", false, false));
+}

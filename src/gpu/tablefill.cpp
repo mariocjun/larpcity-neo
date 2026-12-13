@@ -16,6 +16,8 @@ namespace larp::gpu::tablefill {
 
 namespace {
 
+u64 range_end(u64 start, u64 len) noexcept { return len > ~u64{0} - start ? ~u64{0} : start + len; }
+
 constexpr std::string_view kModule = "larp_gpu::tablefill";
 constexpr auto kRelaxed = std::memory_order_relaxed;
 
@@ -108,7 +110,7 @@ const Persistent* persistent() {
     if (layout == 0 || start == 0) continue;
     const u64 slots = u16_at(layout + 8);
     mine->layouts[i] = layout;
-    mine->tables.push_back({start, start + 32 * slots, static_cast<u32>(i)});
+    mine->tables.push_back({start, range_end(start, 32 * slots), static_cast<u32>(i)});
   }
   std::stable_sort(mine->tables.begin(), mine->tables.end(),
                    [](const Table& a, const Table& b) { return a.start < b.start; });
@@ -276,7 +278,7 @@ u64 writes(u32 i) {
 void written(u64 dst, u64 len) {
   const Persistent* p = g_persistent.load(std::memory_order_acquire);
   if (p == nullptr) return;
-  const u64 end = dst + len;
+  const u64 end = range_end(dst, len);
   if (end <= p->low || dst >= p->high) return;
   // Tables are disjoint: from the last that begins at or before `dst`.
   const auto upto =

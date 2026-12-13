@@ -301,10 +301,10 @@ u64 execute_own(Host& host, const list::HostList& list, std::span<const usize> t
   const u64 from = host.submitted.value[queues::kGraphics];
   auto touch = std::make_unique<Touch>();
   touch->from = from;
-  if (host.signalled[queues::kCompute].load(std::memory_order_acquire) > 0) {
-    for (const usize key : textures) touch->textures.insert_or_assign(key, TexUse{.write = false, .bracket = true});
-    graphics_lists(host, *touch, 0);
-  }
+  // The first compute submission may arrive while this present is still in flight.
+  // It needs all the plane transitions even when there is no earlier compute work to wait for.
+  for (const usize key : textures) touch->textures.insert_or_assign(key, TexUse{.write = false, .bracket = true});
+  if (host.signalled[queues::kCompute].load(std::memory_order_acquire) > 0) graphics_lists(host, *touch, 0);
   std::expected<u64, WinError> fence{0};
   k.submit_zone([&] {
     const auto cast = k.cast(k.list_of(list));

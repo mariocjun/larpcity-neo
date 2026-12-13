@@ -159,6 +159,37 @@ TEST(gpu_descriptor_heaps) {
   ds::set_host_side({});
 }
 
+TEST(gpu_descriptor_late_dynamic_release_ignores_reused_storage) {
+  g_calls.clear();
+  g_make_none = g_keeps = false;
+  ds::set_host_side(stand_in());
+  alignas(64) static u8 storage[16 * 32];
+  const auto address = reinterpret_cast<u64>(storage);
+  const auto create = [=] { return make_heap(ds::kViews, 16, ds::kShaderVisible, {address, sizeof storage}); };
+  const ob::This old = create();
+  RQ(old != nullptr);
+  const usize prior = ds::heap_key(ds::heap_of(old));
+  CK(prior != 0 && ds::host_heap(ds::heap_of(old)) == fake_host());
+  CK(drop_ref(old) == 0);
+
+  // Both the placed descriptor memory and the mock host address are reused.
+  const ob::This fresh = create();
+  RQ(fresh != nullptr);
+  const usize current = ds::heap_key(ds::heap_of(fresh));
+  CK(current != 0 && current != prior);
+  CK(ds::start_of(ds::heap_of(fresh)) == address);
+  CK(ds::host_heap(ds::heap_of(fresh)) == fake_host());
+  g_calls.clear();
+  ds::release_dynamic(prior, 20, 2);
+  CK(g_calls.empty());
+  ds::release_dynamic(current, 20, 2);
+  const std::vector<Call> expected = {{Call::Release, 20, 2}};
+  CK(g_calls == expected);
+  CK(drop_ref(fresh) == 0);
+  ds::set_host_side({});
+  g_calls.clear();
+}
+
 TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   g_calls.clear();
   g_make_none = g_keeps = false;
@@ -167,6 +198,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   const ob::This s = make_heap(ds::kSamplers, 4, ds::kShaderVisible);
   RQ(h != nullptr && s != nullptr);
   const ds::Heap& heap = ds::heap_of(h);
+  const usize key = ds::heap_key(heap);
   const u64 start = ds::start_of(heap), sampler_start = ds::start_of(ds::heap_of(s));
   // Slots by address, in whichever heap holds them.
   const auto slot = ds::detail::shader_slot(start + 3 * 32 + 5);
@@ -184,7 +216,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   ds::view_slot_returning(start);
   ds::remake(start, ds::host::By::Draw);
   CK(!ds::unmake_shown(start, nullptr));
-  ds::release_dynamic(reinterpret_cast<usize>(&heap), 20, 2);
+  ds::release_dynamic(key, 20, 2);
   CK(g_calls.empty());
   // Made on first use, from what was written so distant, in order; once.
   CK(ds::host_heap(heap) == fake_host() && ds::host_heap(heap) == fake_host());
@@ -201,8 +233,8 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   ds::view_slot_returning(start + 7 * 32);
   ds::remake(start + 8 * 32, ds::host::By::Draw);
   CK(ds::unmake_shown(start + 4 * 32, nullptr));
-  ds::release_dynamic(reinterpret_cast<usize>(&heap), 20, 2);
-  ds::release_dynamic(usize{0x1234}, 20, 2);  // no heap of ours
+  ds::release_dynamic(key, 20, 2);
+  ds::release_dynamic(0, 20, 2);  // no heap of ours
   const std::vector<Call> after = {{Call::Mirror, 5, start + 5 * 32, ds::host::By::Drain},
                                    {Call::Freed, 6},
                                    {Call::Keeps, 7},
@@ -218,7 +250,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   ds::mirror_now(sampler_start + 16);
   CK(ds::host_heap(ds::heap_of(s)) == nullptr && ds::host_heap(ds::heap_of(s)) == nullptr);
   ds::mirror_now(sampler_start + 16);
-  ds::release_dynamic(reinterpret_cast<usize>(&ds::heap_of(s)), 0, 1);
+  ds::release_dynamic(ds::heap_key(ds::heap_of(s)), 0, 1);
   const std::vector<Call> none = {{Call::Make, 4, 1}};
   CK(g_calls == none);
   g_calls.clear();
@@ -227,7 +259,7 @@ TEST(gpu_descriptor_shader_heaps_and_their_host_heaps) {
   CK(drop_ref(h) == 0);
   const std::vector<Call> dropped = {{Call::Drop}};
   CK(g_calls == dropped && !ds::detail::shader_slot(start + 32));
-  ds::release_dynamic(reinterpret_cast<usize>(&heap), 20, 2);
+  ds::release_dynamic(key, 20, 2);
   CK(g_calls == dropped);
   ds::set_host_side({});
 

@@ -2,6 +2,7 @@
 #include <d3d12.h>
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <utility>
 
@@ -73,6 +74,16 @@ std::shared_ptr<InputCopies> input_copies(ID3D12Resource* depth, ID3D12Resource*
 }
 
 }  // namespace
+
+bool Inputs::valid_sampling_inputs() const noexcept {
+  if (!copies || !copies->depth || !copies->vectors) return false;
+  const auto fits = [](const std::array<u32, 2>& used, const TextureKey& made) {
+    return used[0] != 0 && used[1] != 0 && used[0] <= made.width && used[1] <= made.height;
+  };
+  return fits(render, copies->made_for[0]) && fits(vectors_size, copies->made_for[1]) &&
+         std::isfinite(jitter[0]) && std::isfinite(jitter[1]) &&
+         std::isfinite(vectors_scale[0]) && std::isfinite(vectors_scale[1]);
+}
 
 InputCopies::~InputCopies() {
   release(depth);

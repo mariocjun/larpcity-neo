@@ -210,6 +210,13 @@ struct Figures {
   double wait_longest_us = 0;
   // XApuDequeueResult said "pending" with commands accepted and not run.
   u64 pending = 0;
+  // Durations over 256 frames at 48 kHz. These counts overlap. Queue to end
+  // includes the worker's signal or wake and any skipped jobs during shutdown.
+  u64 caller_over = 0;
+  u64 wait_over = 0;
+  u64 worker_over = 0;
+  u64 queue_to_end_over = 0;
+  u64 queue_full_returns = 0;  // includes retries by the caller
 };
 [[nodiscard]] Figures take_figures() noexcept;
 

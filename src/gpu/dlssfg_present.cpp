@@ -203,7 +203,11 @@ bool present(void* swap_chain, const resource::HostTexture& shown, std::span<con
     return false;
   };
   if (plain) return aside(p, st.stepped_aside);
-  if (!submitted) return aside(p, st.no_inputs);
+  // NGX receives both active rectangles unchanged. If either is invalid,
+  // show the original frame and restart interpolation on the next good one.
+  if (!submitted || (generator == Generator::Dlss && !submitted->valid_sampling_inputs())) {
+    return aside(p, st.no_inputs);
+  }
   Inputs inputs = std::move(*submitted);
   std::optional<View> viewed;
   if (inputs.camera) viewed = View::of(*inputs.camera, inputs.view_inputs());

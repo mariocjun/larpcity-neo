@@ -13,8 +13,10 @@
 #pragma once
 
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -22,6 +24,20 @@
 #include "larp/core/hash.h"
 
 namespace larp {
+
+namespace flat_map_detail {
+
+[[nodiscard]] constexpr std::optional<usize> capacity_for(usize expected, usize max_slots = ~usize{0}) noexcept {
+  if (max_slots < 8) return std::nullopt;
+  usize capacity = 8;
+  while (capacity - capacity / 8 < expected) {
+    if (capacity > max_slots / 2) return std::nullopt;
+    capacity *= 2;
+  }
+  return capacity;
+}
+
+}  // namespace flat_map_detail
 
 template <class K>
 struct FlatHash {
@@ -71,9 +87,10 @@ class FlatMap {
   [[nodiscard]] usize capacity() const noexcept { return cap_; }
 
   void reserve(usize n) noexcept {
-    usize want = 8;
-    while (want * 7 / 8 < n) want <<= 1;
-    if (want > cap_) rehash(want);
+    constexpr usize max_slots = std::numeric_limits<usize>::max() / sizeof(Entry);
+    const auto want = flat_map_detail::capacity_for(n, max_slots);
+    if (!want) fatal(0, "FlatMap: requested capacity is too large ({})", n);
+    if (*want > cap_) rehash(*want);
   }
 
   [[nodiscard]] V* find(const K& key) noexcept { return const_cast<V*>(std::as_const(*this).find(key)); }
@@ -93,7 +110,7 @@ class FlatMap {
   template <class... A>
   std::pair<V*, bool> try_emplace(const K& key, A&&... args) noexcept {
     if (V* v = find(key)) return {v, false};
-    if ((size_ + 1) * 8 > cap_ * 7) rehash(cap_ ? cap_ * 2 : 8);
+    if (size_ >= cap_ - cap_ / 8) reserve(size_ + 1);
     place(Entry{key, V(std::forward<A>(args)...)}, Hash{}(key));
     ++size_;
     // Robin Hood swaps may have carried the new entry along: look it up.
@@ -157,6 +174,8 @@ class FlatMap {
       if (dist > 250) {
         // Pathological clustering (never with a sane hash): grow and retry.
         const u64 ch = Hash{}(cur.key);
+        constexpr usize max_slots = std::numeric_limits<usize>::max() / sizeof(Entry);
+        if (cap_ > max_slots / 2) fatal(0, "FlatMap: probe overflow at capacity {}", cap_);
         rehash(cap_ * 2);
         place(std::move(cur), ch);
         return;

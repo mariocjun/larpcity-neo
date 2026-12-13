@@ -178,7 +178,8 @@ struct SubmitCalls {
   // ---- D3D12, the clock, the log ----
   // The graphics queue's fence: SetEventOnCompletion(value, Host::event); WaitForSingleObject(Host::event, INFINITE).
   std::expected<void, WinError> (*set_event)(Host& host, u64 value) = nullptr;
-  void (*wait_event)(Host& host) = nullptr;
+  // A successful event wait returns the graphics fence's observed completion value.
+  std::expected<u64, WinError> (*wait_event)(Host& host) = nullptr;
   // device.GetDeviceRemovedReason() failed.
   bool (*removed)(Host& host) = nullptr;
   // std::time::Instant: microseconds of host_report's clock (now_us, stood's).

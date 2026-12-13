@@ -131,6 +131,72 @@ TEST(gpu_host_removal_keeps_partial_lists_after_many_lists_with_no_reported_prog
   ho::set_removal_calls(saved);
 }
 
+TEST(gpu_host_removal_auxiliary_lists_identify_owners_without_borrowing_primary_notes) {
+  const auto saved = ho::removal_calls();
+  static const auto command = [](usize id) { return reinterpret_cast<ID3D12GraphicsCommandList*>(id); };
+  gpu::list::HostList first, second, third;
+  first.list = command(1);
+  first.prelude_list = command(2);
+  first.behind_list = command(3);
+  // Exercise the production lookup without leaving fake owned pointers in the destructor.
+  static ho::DredLists held;
+  held = ho::real_removal_calls().lists_of(first);
+  first.prelude_list = first.behind_list = nullptr;
+  CHECK(held.primary == command(1) && held.prelude == command(2) && held.copyback == command(3));
+  CHECK(held.compute_mirror == nullptr);
+  held.compute_mirror = command(4);
+  second.list = command(5);
+  third.list = command(7);
+  const gpu::list::HostList* runs[] = {&first, &second, &third};
+  ho::RemovalCalls k;
+  k.has_dred = [](ID3D12Device*) { return true; };
+  k.page_fault = [](ID3D12Device*) -> std::optional<D3D12_DRED_PAGE_FAULT_OUTPUT1> { return std::nullopt; };
+  k.lists_of = [](const gpu::list::HostList& run) {
+    if (run.list == command(1)) return held;
+    // 6 has two owners. 7 matches a primary and another run's copyback.
+    return ho::DredLists{run.list, command(6), run.list == command(5) ? command(7) : nullptr};
+  };
+  k.notes_of = [](const gpu::list::HostList& run) {
+    g_said.push_back("notes");
+    return run.notes;
+  };
+  k.pipelines_of = [](const gpu::list::HostList& run) {
+    g_said.push_back("pipelines");
+    return run.pipelines;
+  };
+  k.breadcrumbs = [](ID3D12Device*) -> std::expected<D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT, ho::WinError> {
+    static const D3D12_AUTO_BREADCRUMB_OP ops[] = {D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+                                                   D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED};
+    constexpr usize ids[] = {1, 2, 3, 4, 6, 7, 11, 0};
+    static const UINT done[] = {2, 1, 0, 1, 1, 0, 1, 1};
+    static D3D12_AUTO_BREADCRUMB_NODE nodes[8]{};
+    for (usize i = 0; i < 8; ++i) {
+      nodes[i].pNext = i + 1 < 8 ? &nodes[i + 1] : nullptr;
+      nodes[i].pCommandList = command(ids[i]);
+      nodes[i].pLastBreadcrumbValue = &done[i];
+      nodes[i].BreadcrumbCount = 2;
+      nodes[i].pCommandHistory = ops;
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT out{};
+    out.pHeadAutoBreadcrumbNode = nodes;
+    return out;
+  };
+  ho::Host host;
+  for (const bool numeric : {false, true}) {
+    k.numeric_dred = numeric ? +[] { return true; } : +[] { return false; };
+    ho::set_removal_calls(k);
+    g_said.clear();
+    const auto text = ho::removal_data(host, runs);
+    CHECK(text.contains("2/2 Some(0)") && text.contains("1/2 Aux(prelude owner=0)"));
+    CHECK(text.contains("0/2 Aux(copyback owner=0)") && text.contains("1/2 Aux(compute-mirror owner=0)"));
+    CHECK(text.contains("1/2 Ambiguous") && text.contains("0/2 Ambiguous"));
+    CHECK(text.contains("1/2 None") && text.contains("a list stopped at command 1 of 2 (op 3)"));
+    CHECK(text.contains("auxiliary matches indicate possible owner runs"));
+    CHECK(!text.contains("matching multiple records") && g_said.empty());
+  }
+  ho::set_removal_calls(saved);
+}
+
 TEST(gpu_host_removal_wrapped_history) {
   const ho::RemovalCalls saved = ho::removal_calls();
   static UINT done;

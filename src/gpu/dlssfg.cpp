@@ -409,6 +409,11 @@ std::optional<View> View::of(const Camera& camera, const ViewInputs& inputs) {
   if (!(near > 0.0 && far > near && std::isfinite(far) && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0)) {
     return std::nullopt;
   }
+  // Check the raw dispatch before min/max can hide a NaN or a relative
+  // tolerance can accept infinity <= infinity. Streamline can still build
+  // its own infinite-far projection without using this finite camera.
+  if (!std::isfinite(inputs.planes[0]) || !std::isfinite(inputs.planes[1]) || !std::isfinite(inputs.fov))
+    return std::nullopt;
   // The dispatch's planes and field of view come from this record.
   const f64 least = static_cast<f64>(rmin(inputs.planes[0], inputs.planes[1]));
   const f64 most = static_cast<f64>(rmax(inputs.planes[0], inputs.planes[1]));

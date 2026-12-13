@@ -90,8 +90,8 @@ void copy_mapped(u8* dst, const u8* src, usize len, bool title_dst,
 [[nodiscard]] bool on_wine();
 // host::write_mapped: host memory into title memory, pages not mapped left alone (each such 4 KiB said as a race).
 void write_mapped(u8* dst, const u8* src, usize len);
-// host::wait_card: waits for `event` (no limit), noted as a card wait for the stall watch.
-void wait_card(void* event, const char* what);
+// Wait without a timeout and return the WaitForSingleObject status after ending the stall note.
+u32 wait_card(void* event, const char* what);
 
 // host::for_pieces: `f(at, n)` for the pieces of [start, start + len) cut at multiples of `step`.
 template <class F>

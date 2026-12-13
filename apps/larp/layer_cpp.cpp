@@ -394,7 +394,7 @@ bool copyback_texture_buffer(uintptr_t resource, uint8_t which, uintptr_t* out, 
       return give_address(std::unexpected("the water target resource is not a live layer texture"), out, err, cap,
                           err_len);
     auto result = gpu::copyback::texture_buffer(resource, c);
-    // The final reference would forget the buffer we just made.
+    // Another setup hold alone cannot keep the returned CPU pointer valid.
     if (!hold.release() && result)
       result = std::unexpected("the water target resource was released during readback setup");
     return give_address(result, out, err, cap, err_len);

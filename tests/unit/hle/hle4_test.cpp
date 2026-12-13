@@ -16,6 +16,7 @@
 //   Nothing needs an audio device.
 // Nothing is written to disk.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -1026,6 +1027,47 @@ TEST(audio_coprocessor_messages) {
   m->release(acp);
 }
 
+TEST(audio_xma_new_work_is_seen_between_complete_rounds) {
+  std::vector<u32> busy{0, 2};
+  std::vector<u32> order;
+  std::atomic<bool> dirty{false};
+  // Voice 0 remains writable. Voice 1 is enabled after the initial scan.
+  // Voice 2 still gets its turn before the scan restarts.
+  u32 remaining[] = {4, 0, 1};
+  const auto step = [&](u32 index, bool first) {
+    if (remaining[index] == 0) return false;
+    --remaining[index];
+    order.push_back(index);
+    if (order.size() == 1) {
+      remaining[1] = 1;
+      dirty.store(true, std::memory_order_release);
+    }
+    if (index == 1 || index == 2) CHECK(first);
+    return true;
+  };
+  audio::detail::pump_xma_rounds(busy, &dirty, step);
+  CHECK((order == std::vector<u32>{0, 2}));
+  CHECK(dirty.load() && remaining[0] == 3);
+
+  // The worker acknowledges the command and scans all enabled slots again.
+  dirty.store(false);
+  busy = {0, 1, 2};
+  audio::detail::pump_xma_rounds(busy, &dirty, step);
+  CHECK((order == std::vector<u32>{0, 2, 0, 1, 0, 0}));
+  CHECK(busy.empty());
+}
+
+TEST(audio_xma_notices_pending_work_without_skipping_the_first_round) {
+  std::vector<u32> busy{0, 1};
+  const std::atomic<bool> dirty{true};
+  u32 visits = 0;
+  audio::detail::pump_xma_rounds(busy, &dirty, [&](u32, bool first) {
+    ++visits;
+    return first;
+  });
+  CHECK(visits == 2 && dirty.load());
+}
+
 TEST(audio_xma_packet_header) {
   // 32 bits, MSB first: frames (6), first frame bit (15), metadata (3),
   // packets to skip (8).
@@ -1310,6 +1352,42 @@ TEST(audio_xma_contexts_decode_into_their_output_rings) {
   CHECK(!audio::detail::produced(1).has_value());
 }
 
+TEST(audio_xma_queued_input_stays_ahead_of_a_refill) {
+  for (const u32 first : {0u, 1u}) {
+    XmaRig rig(4 * audio::detail::kBlockBytes);
+    REQUIRE(rig.ok);
+    const auto context = rig.context(1);
+    const u32 other = 1u - first;
+    // One packet in each input. Its last mono frame fills the ring exactly.
+    context.set(0, 1u | 3u << 20 | 4u << 22);
+    context.set(1, 1u | 3u << 27 | 1u << 31);
+    context.set(2, 94);
+    context.set(4, first << 31);
+    context.set(5, rig.input_apu);
+    context.set(6, rig.input_apu + static_cast<u32>(xma::kPacketBytes));
+    context.set(7, rig.output_apu);
+    rig.submit(audio::detail::kEnableXma, {1});
+    audio::detail::pump_once();
+    // Freeze the shared words while refilling, with no concurrent snapshot
+    // by the background decoder. The input order must survive in the context.
+    rig.submit(audio::detail::kDisableXma, {1});
+    CHECK(context.field(1, 31, 1) == 0);
+    CHECK(context.field(0, 20, 2) == (1u << other));
+    CHECK(context.field(4, 31, 1) == other);
+    CHECK(context.field(2, 0, 26) == 0);
+
+    context.set_field(0, 20 + first, 1, 1);
+    rig.submit(audio::detail::kEnableXma, {1});
+    rig.submit(audio::detail::kAdvanceXmaRead, {1, 4});
+    audio::detail::pump_once();
+    rig.submit(audio::detail::kDisableXma, {1});
+    CHECK(context.field(1, 31, 1) == 0);
+    CHECK(context.field(0, 20, 2) == 3);
+    CHECK(context.field(4, 31, 1) == other);
+    CHECK(context.field(2, 0, 26) == 63);  // first frame of the queued packet
+  }
+}
+
 // audio.rs `xma_read_blocks_past_the_ring_end_wrap` and
 // `xma_write_blocks_past_the_ring_end_wrap`: a block number past the end of
 // a ring of four (6) is block 2 of it.
@@ -1360,6 +1438,67 @@ TEST(audio_xma_ring_blocks_past_the_end_wrap) {
     CHECK(rig.bytes_are(0x100, 0x200, 0x55));
     CHECK(rig.bytes_are(0x200, 0x400, 0));
     rig.submit(audio::detail::kDisableXma, {1});
+  }
+}
+
+TEST(audio_xma_frame_across_two_valid_inputs) {
+  constexpr usize kBits = xma::kPacketBytes * 8;
+  // The same 31-bit silent mono frame as silent_stream, MSB first.
+  constexpr u32 kSilent = (31u << 16) | (0b10u << 14);
+  for (const u32 first : {0u, 1u}) {
+    // Split the frame after its length, then inside the length itself.
+    const u32 prefix = first == 0 ? 16u : 8u;
+    const u32 tail = 31u - prefix;
+    const usize start = kBits - prefix;
+    for (const bool matches : {true, false}) {
+      XmaRig rig(12 * audio::detail::kBlockBytes);
+      REQUIRE(rig.ok);
+      std::vector<u8> data(2 * xma::kPacketBytes, 0xff);
+      const auto put = [&](usize at, u32 value, usize width) {
+        for (usize i = 0; i < width; ++i) {
+          const usize p = at + i;
+          const u8 bit = static_cast<u8>((value >> (width - 1 - i)) & 1u);
+          data[p / 8] = static_cast<u8>((data[p / 8] & ~(0x80u >> (p % 8))) | (bit << (7 - p % 8)));
+        }
+      };
+      // A mismatched continuation must leave the next independent frame intact.
+      const u32 offset = tail + (matches ? 0u : 1u);
+      put(0, 1u << 26 | static_cast<u32>(start - 32) << 11, 32);
+      put(kBits, 1u << 26 | offset << 11, 32);
+      put(start, kSilent >> tail, prefix);
+      put(kBits + 32, kSilent, tail);
+      put(kBits + 32 + offset, kSilent, 31);
+      if (matches) {
+        const auto frame = xma::read_frame(data, start);
+        REQUIRE(frame && frame->next == kBits + 32 + offset);
+        xma::Decoder decoder(1, 48'000);
+        std::vector<i16> pcm;
+        const auto decoded = decoder.decode(frame->data, frame->bits, pcm);
+        REQUIRE(decoded);
+      }
+      // Reverse physical order so the second packet must come from the
+      // alternate input address, even though the heap allocation is shared.
+      auto* const base = static_cast<u8*>(rig.input);
+      std::memcpy(base + xma::kPacketBytes, data.data(), xma::kPacketBytes);
+      std::memcpy(base, data.data() + xma::kPacketBytes, xma::kPacketBytes);
+      const auto context = rig.context(1);
+      context.set(0, 1u | 3u << 20 | 12u << 22);
+      context.set(1, 1u | 3u << 27 | 1u << 31);
+      context.set(4, first << 31);
+      context.set(5 + first, rig.input_apu + static_cast<u32>(xma::kPacketBytes));
+      context.set(6 - first, rig.input_apu);
+      context.set(7, rig.output_apu);
+      rig.submit(audio::detail::kEnableXma, {1});
+      audio::detail::pump_once();
+      // One or two complete frames and exactly one overlap tail.
+      const usize samples = (matches ? 2u : 1u) * xma::kFrameSamples + xma::kFrameSamples / 2;
+      CHECK(audio::detail::produced(1) == samples);
+      rig.submit(audio::detail::kDisableXma, {1});
+      CHECK(context.field(0, 20, 2) == 0);
+      CHECK(context.field(2, 26, 5) == audio::detail::kInputInvalid);
+      CHECK(rig.bytes_are(0, samples * 2, 0));
+      CHECK(rig.bytes_are(samples * 2, rig.ring_bytes, 0x55));
+    }
   }
 }
 
@@ -1699,6 +1838,13 @@ TEST(dsp_worker_bounds_a_burst_and_writes_nothing_after_deactivation) {
   CHECK(dsp::XDspDisconnect(connection) == 0);
   const dsp::detail::Figures figures = dsp::detail::take_figures();
   CHECK(figures.worker_blocks == 203);
+  CHECK(figures.caller_over <= figures.calls);
+  CHECK(figures.worker_over <= figures.queue_to_end_over);
+  CHECK(figures.wait_over <= figures.queue_to_end_over);
+  CHECK(figures.queue_to_end_over <= figures.worker_blocks);
+  const auto cleared = dsp::detail::take_figures();
+  CHECK(cleared.caller_over == 0 && cleared.worker_over == 0);
+  CHECK(cleared.wait_over == 0 && cleared.queue_to_end_over == 0);
 }
 
 // Upstream #5534 (audio.rs `step_output_address_rejects_u32_overflow_wraparound`,

@@ -447,11 +447,13 @@ Translated emit_forms(const Container& c, const NativeProgram& native, const ir:
     f->res = std::move(*res);
     return f;
   };
-  // An AMD native 64-lane wave can encounter the same EXECZ early return
-  // as two 32-lane waves. Retry only the full-wave half sum. Keep the
-  // original refusal if the proof that every lane participates still fails.
-  if (host_amd() && native.stage == HwStage::Cs && native.wave64 && !host_uses_wave32() && original_what &&
-      *original_what == "a wave sum of 16-bit floats where not every lane runs") {
+  // A native 64-lane wave can encounter the same EXECZ early return as
+  // two 32-lane waves. A wrapper may report NVIDIA even when the device
+  // supports 64 lanes. Keep the original refusal unless the retried form
+  // proves every lane participates and actually emits a full wave.
+  if (native.stage == HwStage::Cs && native.wave64 && original_what &&
+      *original_what == "a wave sum of 16-bit floats where not every lane runs" && !host_uses_wave32() &&
+      (host_amd() || nvidia_wave64(host_vendor(), host_max_wave()))) {
     if (auto full = form(ir::without_early_outs(p))) {
       Emitted again = emit_program(c, native, full->p, full->st, full->io, full->res);
       if (again && again->second == std::optional<u32>(64)) return shader_of(std::move(again));
@@ -683,7 +685,19 @@ std::expected<HostShader, ShaderError> translate(std::span<const u8> container) 
     if (shader) return shader;
     sites::note(by_hash::hash(*c), "translated with its walks: " + shader.error().message());
   }
-  return translate_built(*c, *native, *p);
+  Translated result = translate_built(*c, *native, *p);
+  // A parked 64-bit mask split into scalar moves can force a numeric
+  // ballot in a divergent region. Retry only after the original forms
+  // refused it, with the same host policy as the native wave64 sum.
+  if (!result && unsupported_what(result) == lower::kMaskElsewhere && native->stage == HwStage::Cs &&
+      native->wave64 && !host_uses_wave32() && (host_amd() || nvidia_wave64(host_vendor(), host_max_wave()))) {
+    auto paired = spill::build(*native, true);
+    if (paired && *paired != *p) {
+      Translated retry = translate_built(*c, *native, *paired);
+      if (retry) return retry;
+    }
+  }
+  return result;
 }
 
 std::expected<HostShader, ShaderError> translate_quad_masked(std::span<const u8> container) {

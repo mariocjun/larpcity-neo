@@ -387,7 +387,10 @@ ho::SubmitCalls stand_calls() {
     if (bad) return std::unexpected(err());
     return {};
   };
-  k.wait_event = [](ho::Host&) { say("wait 1"); };
+  k.wait_event = [](ho::Host& h) -> std::expected<u64, ho::WinError> {
+    say("wait 1");
+    return h.submitted.value[0];
+  };
   k.removed = [](ho::Host&) { return flag("removed", 10); };
   k.now_us = [] { return std::exchange(g_now, g_now + g_step); };
   k.say = [](bool error, std::string_view text) { say(std::format("{} {}", error ? "error" : "warn", text)); };

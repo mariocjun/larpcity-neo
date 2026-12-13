@@ -643,8 +643,10 @@ using QueueRef = Instance<Queue>;
 Hresult fail(const Request& r, Hresult hr, std::string_view why) {
   LARP_LOG(Warn, "dstorage", "dstorage: request failed", log_arg("why", why), log_arg("options", r.options),
            log_arg("offset", r.offset), log_arg("source_size", r.source_size),
-           log_arg("destination_size", r.destination_size), log_arg("intermediate_size", r.intermediate_size),
-           log_arg("tag", r.tag), log_arg("name", text(r.name)), log_arg("hr", static_cast<u32>(hr)));
+           log_arg("destination_size", r.destination_size), log_arg("hr", static_cast<u32>(hr)));
+  LARP_LOG(Warn, "dstorage", "dstorage: failed request details", log_arg("hr", static_cast<u32>(hr)),
+           log_arg("offset", r.offset), log_arg("tag", r.tag), log_arg("name", text(r.name)),
+           log_arg("intermediate_size", r.intermediate_size));
   return hr;
 }
 

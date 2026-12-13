@@ -703,12 +703,15 @@ fg::Inputs submitted(std::array<u32, 2> size, bool sure) {
   copies->vectors = res(v);
   g_descs[d] = D3D12_RESOURCE_DESC{};  // the Rust's: a default description
   g_descs[v] = D3D12_RESOURCE_DESC{};
-  copies->made_for = {fg::TextureKey{64, 64, 10}, fg::TextureKey{64, 64, 10}};
   const u32 rk = r(3);
   const u32 mul = pick<u32>(rk, std::array<u32, 3>{1, 2, 2});
   const std::array<u32, 2> render{size[0] * mul / 3, size[1] * mul / 3};
   const u32 vb = r(5);
   const std::array<u32, 2> vectors_size = vb == 0 ? std::array<u32, 2>{render[0] + 16, render[1]} : render;
+  // This fixture exercises presentation of valid frame inputs. Match the mock
+  // copies to their active regions, including the extra motion-vector columns.
+  copies->made_for = {fg::TextureKey{render[0], render[1], 10},
+                      fg::TextureKey{vectors_size[0], vectors_size[1], 10}};
   using F2 = std::array<f32, 2>;
   const u32 vs = r(3);
   const F2 vectors_scale = pick<F2>(vs, std::array<F2, 3>{F2{0.0f, 0.0f}, F2{1.0f, 1.0f}, F2{-0.5f, 0.25f}});

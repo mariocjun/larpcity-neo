@@ -65,6 +65,35 @@ TEST(gpu_texevents_shape_of_a_whole_texture_and_of_its_levels) {
   CK(tx::handle_shape(key, 2) != from2 && tx::handle_shape(key, 2)->held == 2);
 }
 
+TEST(gpu_texevents_volume_handle_keeps_the_depth_of_each_resident_mip) {
+  rs::Words volume = tex2d(64, 32, 28, 7, 16);
+  volume[0] = gpu::formats::kTexture3d;
+  for (const u32 first : {0u, 2u, 5u, 6u}) {
+    const auto shape = tx::handle_shape(volume, first);
+    REQUIRE(shape != nullptr);
+    REQUIRE(shape->base == first && shape->levels == 7 - first);
+    const auto host = rs::placed_host_desc(shape->desc);
+    REQUIRE(host.has_value());
+    CK(host->depth_or_array_size == shape->layout.subresource_depth(first));
+    CK(host->mip_levels == shape->levels);
+    if (first == 2) CK(host->width == 16 && host->height == 8 && host->depth_or_array_size == 4);
+
+    // A mip copied between two resident ranges must keep the same depth.
+    const auto resident = rs::placed_layout(shape->desc);
+    REQUIRE(resident.has_value());
+    for (u32 level = 0; level < shape->levels; ++level)
+      CK(resident->subresource_depth(level) == shape->layout.subresource_depth(first + level));
+  }
+}
+
+TEST(gpu_texevents_array_handle_keeps_all_layers_at_a_later_mip) {
+  const auto shape = tx::handle_shape(tex2d(64, 32, 28, 7, 16), 2);
+  REQUIRE(shape != nullptr);
+  const auto host = rs::placed_host_desc(shape->desc);
+  REQUIRE(host.has_value());
+  CK(host->width == 16 && host->height == 8 && host->depth_or_array_size == 16 && host->mip_levels == 5);
+}
+
 TEST(gpu_texevents_shape_of_a_buffer_is_none) {
   rs::Words key{};
   key[0] = 1;

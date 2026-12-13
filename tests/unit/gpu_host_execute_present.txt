@@ -1,0 +1,11 @@
+item F23 q0 f2 l[ ] o[ ] card - backs touch from 1 tex[ 100:01 104:01 106:01 ] y19 s20
+item F29 q0 f30 l[ ] o[ ] card - backs touch from 29 tex[ 103:01 ] y18 s19
+item F105 q0 f4 l[ ] o[ ] card - backs touch from 3 tex[ 107:01 ] y21 s22
+item F121 q0 f17 l[ ] o[ ] card - backs touch from 16 tex[ 100:01 106:01 ] y21 s22
+item F129 q0 f17 l[ ] o[ ] card - backs touch from 16 tex[ 103:01 ] y19 s20
+item F176 q0 f19 l[ ] o[ ] card - backs touch from 18 tex[ 104:01 107:01 ] y19 s20
+item F183 q0 f29 l[ ] o[ ] card - backs touch from 28 tex[ 100:01 104:01 106:01 ] y19 s20
+item F184 q0 f30 l[ ] o[ ] card - backs touch from 29 tex[ 106:01 ] y22 s23
+item F197 q0 f21 l[ ] o[ ] card - backs touch from 20 tex[ 103:01 ] y18 s19
+item F286 q0 f17 l[ ] o[ ] card - backs touch from 16 tex[ 101:01 102:01 ] y20 s21
+item F337 q0 f5 l[ ] o[ ] card - backs touch from 4 tex[ 102:01 104:01 ] y20 s21

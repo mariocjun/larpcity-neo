@@ -151,6 +151,17 @@ TEST(draw_hud_viewport_and_scissors_for_the_draw_alone) {
 
 namespace {
 
+struct WithLayout : Fake {
+  std::optional<dr::Viewport> hud_layout_viewport(const dr::Viewport& v, bool minimap) const {
+    if (!output) return std::nullopt;
+    const gpu::hud_layout::Viewport original{v.x, v.y, v.width, v.height, v.min_depth, v.max_depth};
+    const auto mapped = gpu::hud_layout::detail::viewport_on(original, minimap, *output, true, 0.75f);
+    if (!mapped) return std::nullopt;
+    return dr::Viewport{mapped->top_left_x, mapped->top_left_y, mapped->width, mapped->height,
+                        mapped->min_depth, mapped->max_depth};
+  }
+};
+
 void setup_frontend(Fake& a, St& st, u32 width) {
   a.output = std::pair<u32, u32>{width, 1440};
   st.viewports = {dr::Viewport{0, 0, static_cast<f32>(width), 1440, 0, 1}};
@@ -179,16 +190,6 @@ TEST(draw_frontend_projection_on_a_native_output) {
 }
 
 TEST(draw_ultrawide_frontend_keeps_the_menu_centered_with_radar_layout) {
-  struct WithLayout : Fake {
-    std::optional<dr::Viewport> hud_layout_viewport(const dr::Viewport& v, bool minimap) const {
-      if (!output) return std::nullopt;
-      const gpu::hud_layout::Viewport original{v.x, v.y, v.width, v.height, v.min_depth, v.max_depth};
-      const auto mapped = gpu::hud_layout::detail::viewport_on(original, minimap, *output, true, 0.75f);
-      if (!mapped) return std::nullopt;
-      return dr::Viewport{mapped->top_left_x, mapped->top_left_y, mapped->width, mapped->height,
-                          mapped->min_depth, mapped->max_depth};
-    }
-  };
   for (const u32 width : {5120u, 3440u}) {
     WithLayout a;
     St st;
@@ -216,6 +217,46 @@ TEST(draw_ultrawide_frontend_keeps_the_menu_centered_with_radar_layout) {
     }
     CK(a.scissor_sets[1][0].left == 100 && a.scissor_sets[1][0].right == 300);
   }
+}
+
+TEST(draw_ultrawide_frontend_full_native_clip_covers_the_replacement_viewport) {
+  for (const u32 width : {5120u, 3440u}) {
+    for (const bool active : {false, true}) {
+      WithLayout a;
+      St st;
+      setup_frontend(a, st, width);
+      a.hud = active;
+      st.scissors = {{0, 0, static_cast<i32>(width), 1440}};
+      const auto original = st.scissors;
+      dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
+      REQUIRE(a.draws.size() == 1 && a.scissor_sets.size() == 2 && a.viewport_sets.size() == 2);
+      REQUIRE(a.scissor_sets[0].size() == 1 && a.viewport_sets[0].size() == 1);
+      const auto& r = a.scissor_sets[0][0];
+      const auto& v = a.viewport_sets[0][0];
+      CK(r.top == 0 && r.bottom == 2160);
+      CK(r.left == static_cast<i32>(std::floor(v.x)) && r.right == static_cast<i32>(std::ceil(v.x + v.width)));
+      CK(dr::rects_eq(a.scissor_sets[1], original) && dr::rects_eq(st.scissors, original));
+      CK(dr::viewports_eq(a.viewport_sets[1], st.viewports));
+    }
+  }
+}
+
+TEST(draw_frontend_native_clip_requires_one_full_rect_on_the_legacy_interface) {
+  const auto unchanged = [](u32 width, std::array<u64, 3> desc, std::vector<dr::Rect> clips) {
+    Fake a;
+    St st;
+    setup_frontend(a, st, width);
+    a.desc = desc;
+    st.scissors = std::move(clips);
+    dr::draw_by(a, st, nullptr, 3, 1, 0, 0);
+    CK(a.draws.size() == 1 && a.scissor_sets.empty());
+  };
+  unchanged(2560, {3840, 2160, 28}, {{0, 0, 2560, 1440}});
+  unchanged(5120, {5120, 1440, 28}, {{0, 0, 5120, 1440}});
+  unchanged(5120, {3840, 2160, 29}, {{0, 0, 5120, 1440}});
+  unchanged(5120, {3840, 2160, 28}, {{0, 1, 5120, 1440}});
+  unchanged(5120, {3840, 2160, 28}, {{0, 0, 5120, 1439}});
+  unchanged(5120, {3840, 2160, 28}, {{0, 0, 5120, 1440}, {2, 3, 4, 5}});
 }
 
 TEST(draw_frontend_layout_requires_a_matching_wide_legacy_target_and_projection) {

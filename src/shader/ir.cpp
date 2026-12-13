@@ -327,11 +327,160 @@ struct Move {
   friend constexpr auto operator<=>(const Move&, const Move&) = default;
 };
 
+// A compiler can use the same two lanes for a 64-bit mask at one
+// point and independent scalars elsewhere. Recover a paired move only
+// when every path to both restores reads the matching halves. Adapted
+// from Bruno Magalhães' site_pairs (#432) and rufi's 3a02800df (#5459).
+using Slot = std::pair<u8, u32>;
+
+struct ParkPair {
+  std::vector<std::pair<usize, usize>> moves;
+  u8 code = 0;
+};
+
+template <class Partner>
+std::vector<ParkPair> reused_pairs(const std::vector<Instruction>& list, const std::vector<usize>& leaders,
+                                   std::span<const gfx10::Flow> flows, const std::vector<std::optional<Park>>& parks,
+                                   const std::vector<Slot>& slots, const std::vector<Slot>& pairs,
+                                   const Partner& partner) {
+  // Cut at the same leaders as build(). An unknown edge invalidates the proof.
+  std::vector<usize> block;
+  block.reserve(list.size());
+  for (const auto& inst : list)
+    block.push_back(static_cast<usize>(std::ranges::upper_bound(leaders, inst.offset) - leaders.begin()) - 1);
+  std::vector<std::vector<usize>> next(leaders.size());
+  for (usize i = 0; i < list.size(); ++i) {
+    if (i + 1 < list.size() && block[i] == block[i + 1]) continue;
+    auto& succ = next[block[i]];
+    const auto& flow = flows[i];
+    if (flow.kind == gfx10::Flow::Jump || flow.kind == gfx10::Flow::Branch) {
+      const auto it = std::ranges::lower_bound(leaders, flow.target);
+      if (it == leaders.end() || *it != flow.target) return {};
+      succ.push_back(static_cast<usize>(it - leaders.begin()));
+    }
+    if (flow.kind == gfx10::Flow::Next || flow.kind == gfx10::Flow::Branch) {
+      if (i + 1 == list.size()) return {};
+      succ.push_back(block[i + 1]);
+    }
+  }
+
+  std::vector<ParkPair> result;
+  std::vector<bool> claimed(list.size());
+  for (const auto& [reg, lane] : slots) {
+    if (!contains_v(slots, Slot{reg, lane + 1}) || contains_v(pairs, Slot{reg, lane}) ||
+        contains_v(pairs, Slot{reg, lane + 1}) || (lane && contains_v(pairs, Slot{reg, lane - 1})))
+      continue;
+    std::vector<usize> sites;
+    for (usize i = 0; i < parks.size(); ++i)
+      if (parks[i] && parks[i]->reg == reg && (parks[i]->lane == lane || parks[i]->lane == lane + 1))
+        sites.push_back(i);
+    const usize n = sites.size();
+    std::vector<usize> parent(n), mate(n, kNever);
+    std::vector<bool> bad(n);
+    for (usize j = 0; j < n; ++j) parent[j] = j;
+    const auto root = [&](usize j) {
+      while (parent[j] != j) {
+        parent[j] = parent[parent[j]];
+        j = parent[j];
+      }
+      return j;
+    };
+    // Join matching low/high operations within their block. A lone or
+    // shared site disqualifies its whole connected component.
+    for (usize j = 0; j < n; ++j) {
+      if (parks[sites[j]]->lane != lane) continue;
+      const auto high = partner(sites[j]);
+      if (!high) continue;
+      const auto it = std::ranges::lower_bound(sites, *high);
+      if (it == sites.end() || *it != *high) continue;
+      const usize k = static_cast<usize>(it - sites.begin());
+      parent[root(j)] = root(k);
+      if (mate[k] != kNever) bad[k] = true;
+      mate[j] = k;
+      mate[k] = j;
+    }
+
+    // Each bit names one save of this lane. Entry means that at least
+    // one path arrives with no save. A loop can add further definitions.
+    std::vector<std::vector<usize>> reads(n);
+    const auto connect = [&](u32 which) {
+      std::vector<usize> saves;
+      std::vector<u64> last(next.size());
+      for (usize j = 0; j < n; ++j) {
+        const Park& p = *parks[sites[j]];
+        if (p.lane != which || !p.save) continue;
+        if (saves.size() >= 62) return false;
+        last[block[sites[j]]] = u64{1} << saves.size();
+        saves.push_back(j);
+      }
+      const u64 entry = u64{1} << saves.size();
+      std::vector<u64> reach(next.size());
+      reach[0] = entry;
+      for (bool changed = true; changed;) {
+        changed = false;
+        for (usize b = 0; b < next.size(); ++b) {
+          const u64 out = last[b] ? last[b] : reach[b];
+          for (const usize succ : next[b]) {
+            if ((out & ~reach[succ]) == 0) continue;
+            reach[succ] |= out;
+            changed = true;
+          }
+        }
+      }
+      // Transfer in instruction order so a later save in this block
+      // cannot be mistaken for the one read by an earlier restore.
+      usize saved = 0;
+      for (usize j = 0; j < n; ++j) {
+        const Park& p = *parks[sites[j]];
+        if (p.lane != which) continue;
+        u64& bits = reach[block[sites[j]]];
+        if (p.save) {
+          bits = u64{1} << saved++;
+          continue;
+        }
+        if (!bits || (bits & entry)) bad[j] = true;
+        for (usize k = 0; k < saves.size(); ++k) {
+          if (!(bits & (u64{1} << k))) continue;
+          reads[j].push_back(saves[k]);
+          parent[root(j)] = root(saves[k]);
+        }
+      }
+      return true;
+    };
+    if (!connect(lane) || !connect(lane + 1)) continue;
+
+    std::map<usize, ParkPair> groups;
+    std::set<usize> rejected;
+    for (usize j = 0; j < n; ++j) {
+      const usize group = root(j);
+      if (bad[j] || claimed[sites[j]] || mate[j] == kNever) {
+        rejected.insert(group);
+        continue;
+      }
+      if (parks[sites[j]]->lane != lane) continue;
+      if (!parks[sites[j]]->save) {
+        std::vector<usize> expected;
+        for (const usize save : reads[j]) expected.push_back(mate[save]);
+        std::ranges::sort(expected);
+        if (expected != reads[mate[j]]) rejected.insert(group);
+      }
+      groups[group].moves.emplace_back(sites[j], sites[mate[j]]);
+    }
+    for (auto& [key, group] : groups) {
+      if (rejected.contains(key)) continue;
+      if (std::ranges::none_of(group.moves, [&](const auto& op) { return !parks[op.first]->save; })) continue;
+      for (const auto& [a, b] : group.moves) claimed[a] = claimed[b] = true;
+      result.push_back(std::move(group));
+    }
+  }
+  return result;
+}
+
 // Scalar registers the compiler parked in lanes of a VGPR, as scalar moves
 // (see the Rust for the whole story). Returns the moves (index in `list`,
 // destination code, source code) in order.
-std::vector<Move> unspill(std::vector<Instruction>& list, const std::vector<usize>& leaders, bool wave64, u8 lanes,
-                          u16 vgprs) {
+std::vector<Move> unspill(std::vector<Instruction>& list, const std::vector<usize>& leaders,
+                          std::span<const gfx10::Flow> flows, bool wave64, u8 lanes, u16 vgprs, bool pair_reused) {
   // Scalar parking only ever matches v_writelane_b32 or v_readlane_b32: with
   // neither, nothing is parked.
   if (std::ranges::none_of(list, [](const Instruction& inst) {
@@ -425,7 +574,7 @@ std::vector<Move> unspill(std::vector<Instruction>& list, const std::vector<usiz
   for (usize c = 108; c <= 123; ++c) spare[c] = !used[c];
   for (usize c = past; c < 255; ++c) spare[c] = true;
   std::vector<std::pair<std::pair<u8, u32>, u8>> codes;
-  for (const auto& [reg, lane] : pairs) {
+  const auto take_pair = [&]() -> std::optional<u8> {
     std::optional<usize> at;
     const auto try_c = [&](usize c) {
       if (!at && spare[c] && spare[c + 1]) at = c;
@@ -433,10 +582,35 @@ std::vector<Move> unspill(std::vector<Instruction>& list, const std::vector<usiz
     for (usize c = 108; c < 123; ++c) try_c(c);
     for (usize c = 104; c-- > 0;) try_c(c);
     for (usize c = past; c < 254; ++c) try_c(c);
-    if (!at) return {};
+    if (!at) return std::nullopt;
     spare[*at] = spare[*at + 1] = false;
-    codes.push_back({{reg, lane}, static_cast<u8>(*at)});
+    return static_cast<u8>(*at);
+  };
+  for (const auto& [reg, lane] : pairs) {
+    const auto at = take_pair();
+    if (!at) return {};
+    codes.push_back({{reg, lane}, *at});
     codes.push_back({{reg, lane + 1}, static_cast<u8>(*at + 1)});
+  }
+  std::vector<ParkPair> reused;
+  if (pair_reused && wave64) {
+    reused = reused_pairs(list, leaders, flows, parks, slots, pairs, partner);
+    // Reserve all pairs before assigning the old scalar slots, or none
+    // if that would starve a slot or leave a pair without two codes.
+    const auto before = spare;
+    bool fitted = true;
+    for (auto& pair : reused) {
+      const auto at = take_pair();
+      if (!at) {
+        fitted = false;
+        break;
+      }
+      pair.code = *at;
+    }
+    if (!fitted || static_cast<usize>(std::ranges::count(spare, true)) < slots.size() - codes.size()) {
+      spare = before;
+      reused.clear();
+    }
   }
   for (const auto& slot : slots) {
     if (std::ranges::any_of(codes, [&](const auto& c) { return c.first == slot; })) continue;
@@ -467,6 +641,16 @@ std::vector<Move> unspill(std::vector<Instruction>& list, const std::vector<usiz
     std::optional<std::tuple<bool, u8, u8>> move;
   };
   std::vector<Edit> edits;
+  for (const auto& pair : reused) {
+    for (const auto& [lo, hi] : pair.moves) {
+      const auto& p = *parks[lo];
+      const u8 dst = p.save ? pair.code : p.code, src = p.save ? p.code : pair.code;
+      edits.push_back({p.save ? hi : lo, std::tuple<bool, u8, u8>{true, dst, src}});
+      edits.push_back({p.save ? lo : hi, std::nullopt});
+      parks[lo].reset();
+      parks[hi].reset();
+    }
+  }
   for (usize i = 0; i < list.size(); ++i) {
     if (!parks[i]) continue;
     const auto [save, reg, code, lane] = *parks[i];
@@ -972,7 +1156,7 @@ std::vector<usize> idoms(std::span<const Block> blocks, std::span<const usize> o
   return idom;
 }
 
-std::expected<Program, ShaderError> build(std::span<const u8> code, bool wave64, u16 vgprs) {
+std::expected<Program, ShaderError> build(std::span<const u8> code, bool wave64, u16 vgprs, bool pair_reused) {
   auto decoded = gfx10::decode(code);
   if (!decoded) return isa(decoded.error().offset, decoded.error().reason);
   std::vector<Instruction> list = std::move(*decoded);
@@ -993,7 +1177,7 @@ std::expected<Program, ShaderError> build(std::span<const u8> code, bool wave64,
   }
   std::ranges::sort(leaders);
   leaders.erase(std::unique(leaders.begin(), leaders.end()), leaders.end());
-  const auto parked_moves = unspill(list, leaders, wave64, lanes, vgprs);
+  const auto parked_moves = unspill(list, leaders, flows, wave64, lanes, vgprs, pair_reused);
   const auto block_at = [&](usize offset) -> std::expected<usize, ShaderError> {
     const auto it = std::ranges::lower_bound(leaders, offset);
     if (it == leaders.end() || *it != offset) return isa(offset, "jump into a block");

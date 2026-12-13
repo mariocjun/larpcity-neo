@@ -155,6 +155,9 @@ const std::string* apply(std::string_view hash, std::string_view stage, HostShad
   // The replacement's own code says how it reads its views: no place is shown an unsigned twin for it.
   host.half_views.clear();
   host.half_accesses = 0;
+  // The translator's constant access ranges describe the original code.
+  // The replacement has no such analysis, just like an interface-only load.
+  host.constant_reads.clear();
   // And it takes every entry of its tables as a view's slot alone (sorted, once each: the Rust's BTreeSet).
   host.slot_views.clear();
   for (const UserData& u : host.user_data) {

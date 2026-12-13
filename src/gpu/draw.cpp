@@ -464,8 +464,11 @@ void map_hud_scissors_into(std::vector<Rect>& output, std::span<const Rect> sour
     const f32 right = viewport.x + static_cast<f32>(r.right) * viewport.width / 3840.0f;
     const f32 top = viewport.y + static_cast<f32>(r.top) * viewport.height / 2160.0f;
     const f32 bottom = viewport.y + static_cast<f32>(r.bottom) * viewport.height / 2160.0f;
-    output.push_back(Rect{to_i32(std::floor(left)), to_i32(std::floor(top)), to_i32(std::ceil(right)),
-                          to_i32(std::ceil(bottom))});
+    // Rounding outward must not reopen a zero-width or zero-height clip.
+    const i32 x = to_i32(std::floor(left));
+    const i32 y = to_i32(std::floor(top));
+    output.push_back(Rect{x, y, r.left == r.right ? x : to_i32(std::ceil(right)),
+                          r.top == r.bottom ? y : to_i32(std::ceil(bottom))});
   }
 }
 

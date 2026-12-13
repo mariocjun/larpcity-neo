@@ -260,6 +260,16 @@ TEST(gpu_draw_hud_scissors_reuse_capacity_and_clear_previous) {
   CK(output.capacity() == capacity);
 }
 
+TEST(gpu_draw_hud_empty_scissors_stay_empty_at_fractional_edges) {
+  const std::vector<dr::Rect> source = {{101, 100, 101, 200}, {100, 101, 200, 101}, {101, 101, 102, 102}};
+  std::vector<dr::Rect> output;
+  dr::map_hud_scissors_into(output, source, {960, 1080, 1920, 1080, 0, 1});
+  REQUIRE(output.size() == 3);
+  CK(output[0].left == 1010 && output[0].right == 1010);
+  CK(output[1].top == 1130 && output[1].bottom == 1130);
+  CK(output[2].left == 1010 && output[2].right == 1011 && output[2].top == 1130 && output[2].bottom == 1131);
+}
+
 TEST(gpu_draw_bits_and_seen_empty_by_kind) {
   dr::Bits bits;
   bits.set(3);

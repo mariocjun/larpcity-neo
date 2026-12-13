@@ -106,7 +106,7 @@ void set_relay_land_calls(const RelayLandCalls& calls) noexcept;
 // relay_hand_back of every flight's declared ranges, each range once); then every flight's ranges are done with;
 // then, in the line's order, each flight's read-backs, its bottom-of-pipe writes and the fence signals behind it; the
 // line's lists kept for the lander and what is in the air said again. A removed device fails (said with the flights).
-void relay_land(Host& host, std::vector<Late> items, std::optional<RelayFetchList>& fetch);
+void relay_land(Host& host, std::vector<Late> items, std::optional<RelayFetchList>& fetch, bool fence_removed = false);
 
 // Host::card_back: after a submission ran, for copies in the card's memory: the pieces of the declared ranges the
 // compare found differing (all of a range it did not compare) are fetched with one more wait for the card and merged

@@ -178,6 +178,8 @@ larp_library(larp_gpu
   $<$<PLATFORM_ID:Windows>:src/gpu/heaps_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/residency_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/perf_flags_win.cpp>
+  # skinstat.rs: the peds' sun-tan textures.
+  $<$<PLATFORM_ID:Windows>:src/gpu/skinstat_win.cpp>
   src/gpu/pix.cpp
   $<$<PLATFORM_ID:Windows>:src/gpu/queue_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/list_win.cpp>
@@ -724,6 +726,7 @@ if(LARP_TESTS)
     tests/unit/gpu/device_test.cpp
     tests/unit/gpu/fence_test.cpp
     tests/unit/gpu/heaps_test.cpp
+    tests/unit/gpu/skinstat_test.cpp
     tests/unit/gpu/residency_test.cpp
     tests/unit/gpu/record_priority_test.cpp
     tests/unit/gpu/queue_test.cpp
@@ -897,6 +900,8 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/hle/settings_exposure_test.cpp)
   # `larp zip-logs` on made folders.
   target_sources(larp_unit PRIVATE tests/unit/apps/ziplogs_test.cpp apps/larp/ziplogs.cpp)
+  # What agility.cpp reads from a D3D12Core.dll (not agility.cpp itself: it exports D3D12SDKVersion).
+  target_sources(larp_unit PRIVATE tests/unit/apps/agility_test.cpp apps/larp/agility_pe.cpp)
   # `larp nv-profile` on a driver of the test's own: none reaches nvapi64.dll.
   target_sources(larp_unit PRIVATE tests/unit/apps/nvprofile_test.cpp apps/larp/nvprofile.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/slotfree_test.cpp)
@@ -951,10 +956,16 @@ if(LARP_TESTS)
     -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
   # The same 500 cases lowered as on an NVIDIA host (Neo patch upstream/0105: graphics stages add the host's zero
   # dword to their user-data rows), against the patched Rust.
-  add_test(NAME refdiff_translate_nvidia COMMAND ${CMAKE_COMMAND} -E env LARP_REFDIFF_HOST_NVIDIA=1 ${CMAKE_COMMAND}
+  # Preserve the original container layout for the Rust comparison.
+  add_test(NAME refdiff_translate_nvidia COMMAND ${CMAKE_COMMAND} -E env LARP_REFDIFF_HOST_NVIDIA=1 LARP_DXIL_LAYOUT=original ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=translate "-DARGS=\"${PROJECT_SOURCE_DIR}/tests/unit/translate_cases_500.txt\""
     -DOUT=${PROJECT_BINARY_DIR}/translate_nvidia_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/translate_nvidia_golden.txt
     -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+  # Run the same cases with the native layout policy, including the mixed 64-lane profile.
+  add_test(NAME refdiff_translate_nvidia_wave64 COMMAND ${CMAKE_COMMAND} -E env LARP_REFDIFF_HOST_NVIDIA=1 --unset=LARP_DXIL_LAYOUT ${CMAKE_COMMAND}
+    -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=translate "-DARGS=\"${PROJECT_SOURCE_DIR}/tests/unit/translate_cases_500.txt\""
+    -DOUT=${PROJECT_BINARY_DIR}/translate_nvidia_wave64_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/translate_nvidia_golden.txt
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffWave64.cmake)
   # Neo patch upstream/0101's shapes (the Rust's `refdiff translate-gen-rcp 400 1`, gpu-switch's harness): a v_rcp_f32
   # with 0-2 float operations, selects, an if or a loop, then a rounding or not, so lower's rcp_quantized and
   # rcp_rounded are reached; translated and lowered against the patched Rust.
@@ -1497,7 +1508,7 @@ if(LARP_TESTS)
   add_test(NAME refdiff_gpu_host_execute COMMAND ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-host-execute -DARGS=2000
     -DOUT=${PROJECT_BINARY_DIR}/gpu_host_execute_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_host_execute_golden.txt
-    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffPresent.cmake)
   # pix/events.rs and host.rs's PIX events on the host queues on stand-ins (tools/refdiff_gpu_host_pix.cpp), 2,000
   # of 30,000.
   target_sources(refdiff PRIVATE tools/refdiff_gpu_host_pix.cpp)
@@ -1517,7 +1528,7 @@ if(LARP_TESTS)
   add_test(NAME refdiff_gpu_host_submit COMMAND ${CMAKE_COMMAND}
     -DREFDIFF=$<TARGET_FILE:refdiff> -DMODE=gpu-host-submit -DARGS=2000
     -DOUT=${PROJECT_BINARY_DIR}/gpu_host_submit_out.txt -DGOLDEN=${PROJECT_SOURCE_DIR}/tests/unit/gpu_host_submit_golden.txt
-    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffGolden.cmake)
+    -P ${PROJECT_SOURCE_DIR}/cmake/RefdiffSubmit.cmake)
   # These four references encode two distinct host queues. Exercise the
   # shared route separately in a fresh process because routing is cached.
   set_tests_properties(refdiff_gpu_queues_slotfree refdiff_gpu_host_order refdiff_gpu_host_pix

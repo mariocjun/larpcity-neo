@@ -110,7 +110,18 @@ void stand_tables(bool timing) {
     return {};
   };
   b.set_event_on_completion = [](ID3D12Fence*, u64, void*) -> std::expected<void, ho::WinError> { return {}; };
-  b.wait_card = [](void*, const char* what) { note(std::format("wait {}", what)); };
+  b.wait_card = [](void*, const char* what) -> u32 {
+    note(std::format("wait {}", what));
+    return 0;
+  };
+  b.wait_readback = [](ID3D12Fence* fence, u64 value, void* event, u32) {
+    const auto& calls = ho::relay_back_calls();
+    auto armed = calls.set_event_on_completion(fence, value, event);
+    if (armed) calls.wait_card(event, "a mip level read back");
+    return armed;
+  };
+  // These stand-ins execute immediately. Delayed and removed fences have dedicated unit cases.
+  b.completed = [](ID3D12Fence*) { return ~u64{0} - 1; };
   b.read_back_buffer = [](ho::Host&, gpu::hostmem::Pool, u64) { return fake<ID3D12Resource>(0x90); };
   b.copy_texture_region = [](ID3D12GraphicsCommandList*, ID3D12Resource*, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT&,
                              ID3D12Resource*, u32 sub) { note(std::format("copytex {}", sub)); };
@@ -231,6 +242,36 @@ TEST(gpu_host_relayback_old_way_fetch) {
   fetch.reset();
 }
 
+TEST(gpu_host_relayback_requires_a_completed_fetch) {
+  for (int fault = 0; fault < 3; ++fault) {
+    const Saved saved;
+    stand_tables(true);
+    auto b = ho::relay_back_calls();
+    if (fault == 0) b.wait_card = [](void*, const char*) { return ~u32{0}; };
+    if (fault == 1) b.completed = [](ID3D12Fence*) { return u64{0}; };
+    if (fault == 2) b.completed = [](ID3D12Fence*) { return ~u64{0}; };
+    ho::set_relay_back_calls(b);
+    g_mapped.assign(0x20000, 0xaa);
+    {
+      auto& slot = ho::card_work();
+      const std::lock_guard lock(slot.mu);
+      slot.work.emplace();
+    }
+    const auto plan = plan_of(copy_of(0x10000, 0x20000), 1, 0);
+    const ho::CardPlan* plans[] = {&plan};
+    ho::Host host;
+    std::optional<ho::RelayFetchList> fetch;
+    g_log.clear();
+    ho::relay_card_back(host, plans, fetch);
+    CHECK(fetch && fetch->sent == 1 && fetch->buffer);
+    CHECK(g_log.contains("fail what shaders wrote"));
+    CHECK(g_log.contains(fault == 0   ? "fetch wait failed with status 0xffffffff"
+                         : fault == 1 ? "fetch fence reached 0 of 1"
+                                      : "fetch fence reported device removal"));
+    CHECK(!g_log.contains("opening ") && !g_log.contains("merge ") && !g_log.contains("\nfetched "));
+  }
+}
+
 TEST(gpu_host_relayback_no_list_fails) {
   const Saved saved;
   stand_tables(true);
@@ -275,4 +316,105 @@ TEST(gpu_host_relayback_read_now) {
   CHECK(g_log ==
         "own_pair\nfence\ncopytex 2\ncopytex 3\nexecute\nsignal 1\ncard_sent 0\nwait a mip level read back\n"
         "copytex 2\ncopytex 3\nexecute\nsignal 2\ncard_sent 0\nwait a mip level read back\n");
+}
+
+TEST(gpu_host_read_now_holds_both_resources_until_the_private_fence_completes) {
+  const Saved saved;
+  stand_tables(true);
+  auto p = ho::plan_calls();
+  p.release = [](void* obj) {
+    if (obj == fake<ID3D12Resource>(0x90)) note("release destination");
+    if (obj == fake<ID3D12Resource>(0x95)) note("release source");
+  };
+  ho::set_plan_calls(p);
+  auto r = ho::relay_calls();
+  r.allocator_reset = [](ID3D12CommandAllocator*) -> std::expected<void, ho::WinError> {
+    note("reset");
+    return {};
+  };
+  ho::set_relay_calls(r);
+  auto base = ho::relay_back_calls();
+  base.add_ref = [](void* obj) {
+    CHECK(obj == fake<ID3D12Resource>(0x95));
+    note("retain source");
+  };
+  base.map = [](ID3D12Resource*, u64) -> std::expected<const u8*, ho::WinError> {
+    note("map");
+    return g_mapped.data();
+  };
+  ho::Host host;
+  g_mapped.assign(8, 7);
+  const std::pair<u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT> parts[] = {{0, {}}};
+  const auto read = [&] { return ho::read_now(host, fake<ID3D12Resource>(0x95), parts, 8); };
+  enum class Fault { Signal, Arm, Wait, Early, Removed };
+  for (const auto fault : {Fault::Signal, Fault::Arm, Fault::Wait, Fault::Early, Fault::Removed}) {
+    ho::detail::reset_read_now_for_tests();
+    auto b = base;
+    b.completed = [](ID3D12Fence*) { return u64{0}; };
+    if (fault == Fault::Signal) {
+      b.signal = [](void*, ID3D12Fence*, u64) -> std::expected<void, ho::WinError> {
+        note("signal failed");
+        return std::unexpected(ho::error_from_hresult(-1));
+      };
+    } else if (fault == Fault::Arm) {
+      b.set_event_on_completion = [](ID3D12Fence*, u64, void*) -> std::expected<void, ho::WinError> {
+        note("arm failed");
+        return std::unexpected(ho::error_from_hresult(-1));
+      };
+    } else if (fault == Fault::Wait) {
+      b.wait_readback = [](ID3D12Fence*, u64, void*, u32 ms) -> std::expected<void, ho::WinError> {
+        CHECK(ms == 2'000);
+        note("wait failed");
+        return std::unexpected(ho::error_from_hresult(-1));
+      };
+    } else if (fault == Fault::Removed) {
+      b.completed = [](ID3D12Fence*) { return ~u64{0}; };
+    }
+    ho::set_relay_back_calls(b);
+    g_log.clear();
+    CHECK(!read());
+    CHECK(g_log.find("retain source\nexecute\n") != std::string::npos);
+    CHECK(g_log.find("release ") == std::string::npos && g_log.find("map") == std::string::npos);
+    if (fault == Fault::Removed) {
+      CHECK(g_log.find("fail host GPU device removed") != std::string::npos);
+      continue;
+    }
+    CHECK(g_log.find("warn mips: readbacks paused") != std::string::npos);
+    g_log.clear();
+    CHECK(!read());
+    CHECK(g_log.empty());  // No allocation, reset, mapping, release or second wait.
+    if (fault == Fault::Signal) continue;  // There may never be a marker to observe.
+
+    // A later read observes completion before returning either resource or resetting the allocator.
+    ho::set_relay_back_calls(base);
+    const auto next = read();
+    CHECK(next && next->size() == 8 && next->front() == 7);
+    CHECK(g_log.starts_with("release source\nrelease destination\nreset\n"));
+    CHECK(g_log.find("signal 2\n") != std::string::npos);
+    CHECK(g_log.ends_with("release source\nmap\nrelease destination\n"));
+  }
+}
+
+TEST(gpu_host_read_now_failure_before_execute_allows_reuse) {
+  const Saved saved;
+  stand_tables(true);
+  ho::detail::reset_read_now_for_tests();
+  const auto original = ho::relay_calls();
+  auto bad = original;
+  bad.close = [](ID3D12GraphicsCommandList*) -> std::expected<void, ho::WinError> {
+    return std::unexpected(ho::error_from_hresult(-1));
+  };
+  ho::set_relay_calls(bad);
+  auto b = ho::relay_back_calls();
+  b.completed = [](ID3D12Fence*) { note("poll"); return u64{0}; };
+  ho::set_relay_back_calls(b);
+  ho::Host host;
+  const std::pair<u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT> parts[] = {{0, {}}};
+  g_log.clear();
+  CHECK(!ho::read_now(host, fake<ID3D12Resource>(0x95), parts, 8));
+  CHECK(g_log.find("poll") == std::string::npos && g_log.find("execute") == std::string::npos);
+  ho::set_relay_calls(original);
+  g_log.clear();
+  CHECK(!ho::read_now(host, fake<ID3D12Resource>(0x95), parts, 8));
+  CHECK(g_log.find("execute\nsignal 2\n") != std::string::npos);
 }

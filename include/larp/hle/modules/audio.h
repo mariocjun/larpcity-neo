@@ -27,11 +27,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
+#include <vector>
 
 #include "larp/core/base.h"
 #include "larp/hle/modules/xgameruntime.h"
@@ -224,6 +226,24 @@ struct AcpMethods {
   Hresult (*spare[8])(Acp* self);
 };
 static_assert(sizeof(AcpMethods) == (6 + 8) * 8);
+
+// Each round offers one block to every remaining voice. A mixer that
+// continuously frees a ring can keep this list busy indefinitely. Finish
+// the round, then let the worker rebuild the list for a new enable or read.
+// Leave the flag set for the worker to recheck before sleeping.
+template <class Step>
+void pump_xma_rounds(std::vector<u32>& busy, const std::atomic<bool>* dirty, Step&& step) {
+  bool first = true;
+  while (!busy.empty()) {
+    usize kept = 0;
+    for (const u32 index : busy) {
+      if (step(index, first)) busy[kept++] = index;
+    }
+    busy.resize(kept);
+    if (dirty && dirty->load(std::memory_order_acquire)) break;
+    first = false;
+  }
+}
 
 // For tests. One decoding pass on the calling thread (the decoder thread
 // runs them too): every enabled context's ring filled as far as it has room.

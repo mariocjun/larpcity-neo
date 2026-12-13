@@ -186,6 +186,20 @@ TEST(log_temporary_string_arguments_survive) {
   CHECK(s.find("no arguments") != std::string::npos);
 }
 
+TEST(log_fixed_arguments_keep_the_last_field_in_the_queue) {
+  const Path p = fresh("fixed-args.log");
+  log_init({.file = p, .cap = Level::Info, .json = false, .echo_stderr = false, .queue_records = 64});
+  LARP_LOG(Info, "unit", "complete record", log_arg("n", 1), log_arg("source", made('x')),
+           log_arg("loaded", 2), log_arg("compiled", 3), log_arg("total", 5), log_arg("last", made('z')));
+  log_flush();
+  log_shutdown();
+  const std::string s = read_all(p);
+  CHECK(count(s, "complete record") == 1);
+  CHECK(s.find(made('x')) != std::string::npos);
+  CHECK(s.find("total=5") != std::string::npos);
+  CHECK(s.find(made('z')) != std::string::npos);
+}
+
 // ---- the ring of the log's last lines (log_ring.h) ----
 
 namespace {

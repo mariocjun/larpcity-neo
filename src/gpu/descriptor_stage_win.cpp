@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <atomic>
 #include <expected>
 #include <format>
@@ -622,6 +623,16 @@ usize refused_kind(const View& view) {
   return 5;
 }
 
+// A change during creation stops later binds from finding this slot, but
+// this bind still uses it. Keep its actual copy even if another copy now
+// answers at the same address. Only cache lookups covered by the watch.
+std::optional<Resolved> resolved_for(host::BufferCopy& copy, std::pair<u64, u64> range) {
+  if (!copy.shadow || copy.by.first < range.first ||
+      sat_add(copy.by.first, std::max<u64>(copy.by.second, 1)) > range.second)
+    return std::nullopt;
+  return Resolved{std::move(copy.shadow), copy.address, copy.len};
+}
+
 // A thread's own: the staging slots it took and has not used, its set of
 // views of per-frame memory, and the views it made at a bind in that set.
 struct Mine {
@@ -707,20 +718,15 @@ struct Mine {
     const u32 slot = *got;
     // Before the making: a change it does not see comes after.
     const u64 stamp = g_seq.load();
-    std::optional<host::MadeView> made_view = host::make(view, cpu(h, slot));
+    host::BufferCopy owner;
+    std::optional<host::MadeView> made_view = host::make(view, cpu(h, slot), &owner);
     if (!made_view) {
       slots.push_back(slot);
       count(detail::kNRefused + refused_kind(view));
       return std::unexpected(with_view(Got::Kind::Refused, std::move(view)));
     }
     host::write_shift(h.shifts.get(), h.base + slot, made_view->shift);
-    // As for a kept view (make_kept).
-    std::optional<Resolved> resolved;
-    if (auto copy = host::buffer_copy_by(view);
-        copy && copy->by.first >= range.first &&
-        sat_add(copy->by.first, copy->by.second > 1 ? copy->by.second : 1) <= range.second)
-      resolved = Resolved{std::move(copy->shadow), copy->address, copy->len};
-    Framed framed{std::move(view), slot, h.base + slot, range, stamp, std::move(resolved)};
+    Framed framed{std::move(view), slot, h.base + slot, range, stamp, resolved_for(owner, range)};
     auto added = set->add(h, std::move(framed), std::move(made_view->kept));
     ++made;
     // A change told while it was made that meets it: its slot is not its
@@ -779,7 +785,8 @@ std::expected<std::shared_ptr<KeptView>, Got> make_kept(View view, u64 key) {
   // With the bytes its raw view begins early by, for the slot's entry in the
   // heap's table of shifts.
   host::Kept resource;
-  if (std::optional<host::MadeView> made = host::make(view, at)) {
+  host::BufferCopy owner;
+  if (std::optional<host::MadeView> made = host::make(view, at, &owner)) {
     host::write_shift(h->shifts.get(), h->base + slot, made->shift);
     resource = std::move(made->kept);
   } else if (null) {
@@ -801,16 +808,8 @@ std::expected<std::shared_ptr<KeptView>, Got> make_kept(View view, u64 key) {
     count(detail::kNNulls);
   else
     count(detail::kNMade + usize{placed} * 2 + usize{!buffer});
-  // The copy the view reads, as `readable` would resolve it now, if the
-  // memory it was found by lies in `range`, whose changes make the view
-  // again.
   std::optional<Resolved> resolved;
-  if (range && buffer) {
-    if (auto copy = host::buffer_copy_by(view);
-        copy && copy->by.first >= range->first &&
-        sat_add(copy->by.first, copy->by.second > 1 ? copy->by.second : 1) <= range->second)
-      resolved = Resolved{std::move(copy->shadow), copy->address, copy->len};
-  }
+  if (range && buffer) resolved = resolved_for(owner, *range);
   // Of a texture view, what a use of it finds it to be, as `readable` would
   // find it now: kept if it holds no host resource but the one the view's
   // own holds.
@@ -1480,12 +1479,32 @@ void sweep() {
     retire_all(std::span(gone_views));
     unindexed.clear();
   }
-  // Threads that make views of per-frame memory no more: their sets end.
-  std::vector<std::shared_ptr<Mine>> mines;
+  // Only the thread, this registry and sweep snapshots hold a Mine. No
+  // weak handles exist. Under the registry lock a sole owner means the
+  // thread exited and no other sweep can still be using its slots.
+  std::vector<std::shared_ptr<Mine>> mines, exited;
   {
     const std::lock_guard lock(g_mines_mu);
-    mines = g_mines;
+    mines.reserve(g_mines.size());
+    for (auto& m : g_mines) {
+      if (m.use_count() == 1)
+        exited.push_back(std::move(m));
+      else
+        mines.push_back(m);
+    }
+    if (!exited.empty()) std::erase_if(g_mines, [](const auto& m) { return !m; });
   }
+  // Synchronize with the thread's last use. Only unassigned slots go
+  // straight back. FrameSet retires its views in list order as usual,
+  // outside both locks, when the snapshot lets the cache go.
+  for (const auto& m : exited) {
+    const std::lock_guard held(m->mu);
+    if (Heap* const h = heap(); h && !m->slots.empty()) {
+      const std::lock_guard lock(h->free_mu);
+      h->free.insert(h->free.end(), m->slots.begin(), m->slots.end());
+    }
+  }
+  exited.clear();
   for (const auto& m : mines) {
     std::unique_lock held(m->mu, std::try_to_lock);
     if (!held.owns_lock()) continue;

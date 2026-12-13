@@ -5,6 +5,7 @@
 // LARP_SLFG_NO_CAMERA. The calls table saved and restored.
 #include <array>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numbers>
@@ -222,6 +223,40 @@ TEST(dlssfg_streamline_for_streamline_keeps_the_earlier_camera_between_frames) {
     CK(!sl.earlier.has_value());
   }
   CK(st.title_frames.load() == 3 && st.no_camera.load() == 0);
+}
+
+TEST(dlssfg_a_missing_depth_plane_cannot_match_both_camera_planes) {
+  // min/max would otherwise duplicate the only finite plane, within tolerance of both.
+  auto camera = camera_at({0.0f, 0.0f, 0.0f}, 0.0f);
+  camera.near_plane = 1.0f;
+  camera.far_plane = 1.0005f;
+  const f32 missing_plane = std::numeric_limits<f32>::quiet_NaN();
+  CK(fg::View::of(camera, {{1.0005f, 1.0f}, kFov, true}).has_value());
+  CK(!fg::View::of(camera, {{missing_plane, 1.0f}, kFov, true}));
+  CK(!fg::View::of(camera, {{1.0f, missing_plane}, kFov, false}));
+}
+
+TEST(dlssfg_streamline_an_infinite_far_plane_keeps_the_dispatch_projection) {
+  Calls calls;
+  const auto camera = camera_at({1.0f, 2.0f, 3.0f}, 0.0f);
+  submit(camera);
+  const auto first = fg::for_streamline(true);
+  REQUIRE(first && first->has_camera());
+  submit(camera);
+  {
+    auto& s = fg::detail::inputs_state();
+    std::lock_guard held(s.submitted_lock);
+    s.submitted->planes[0] = std::numeric_limits<f32>::infinity();
+  }
+  const auto frame = fg::for_streamline(true);
+  REQUIRE(frame.has_value());
+  CK(!frame->has_camera() && frame->reset);
+  const auto constants = frame->constants(false);
+  CK(constants.camera_view_to_clip == frame->projection.to_clip && std::isfinite(constants.camera_far));
+  CK(constants.clip_to_prev_clip == fg::kIdentity && constants.prev_clip_to_clip == fg::kIdentity);
+  submit(camera);
+  const auto resumed = fg::for_streamline(true);
+  CK(resumed && resumed->has_camera() && resumed->reset && !resumed->camera->earlier);
 }
 
 TEST(dlssfg_streamline_a_frame_that_does_not_fit_or_has_no_projection_is_not_given) {

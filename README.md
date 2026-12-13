@@ -2,15 +2,23 @@
 
 LarpCity Neo is an experimental C++ compatibility layer for Windows. Use your own game files. This repository includes no game content and has no affiliation with the game's developer or publisher.
 
-## Development since Test 10
+## Test 11
 
-`main` contains work in progress. The [Test 10 downloads](https://github.com/larpcity/larpcity-neo/releases/tag/neo-t10) still correspond to the [Test 10 source](https://github.com/larpcity/larpcity-neo/tree/neo-t10). The development branch includes new fixes and tests. The combined changes still need gameplay testing, particularly on Radeon and Arc hardware.
+Choose the **Windows AMD** or **Windows NVIDIA** FULL package on the [releases page](https://github.com/larpcity/larpcity-neo/releases). Extract it into a new folder. Keep your existing saves and configuration backed up. Both packages use the C++ GPU layer and shader translator. Test 10 remains available for comparison.
+
+Test 11 includes fixes for pipeline preparation, buffer lifetime, input, audio decoding and frame generation. Some driver hangs and visual issues remain under investigation. If a problem persists, include the exact build, GPU and driver, how to reproduce it, and the log and crash text from the same run. Review files for personal information before sharing them. Keep memory dumps private.
+
+### Changes since Test 10
 
 - **Controls.** Neo uses the [keyboard and mouse layout](config/controls.ini) when it finds no user file. To customize it, copy the template to the launcher folder as `controls.ini`. Keep your existing file if you have one. F10 shows whether keyboard driving is active and which settings the renderer can apply. On the Untested page, you can switch off five shadow effects together. This changes image quality and requires a manual selection.
-- **Pipeline preparation.** [Optional history reuse](tools/pipeline_seed.md) can prepare related mesh states before first use. It can add startup work and still miss a state. Prediction is off by default.
-- **Graphics.** The C++ renderer checks device format support, clears retired descriptors and orders graphics queue work with presentation. AMD and Intel adapters now use SDK-compatible shader metadata by default. When a mesh exceeds the SDK output limit, Neo can remove fields that the matching pixel shader never reads. Driver hangs remain under investigation.
-- **Audio.** The decoder holds audio allocations through completion. Convolution ignores non-finite input and the optional DSP worker records a ticket before publishing each command. A bad pitch value can no longer carry over into the next converted packet. Audio dropouts remain under investigation.
-- **Diagnostics.** [Pass timing](tools/neo_pass_report.py) and [memory reports](tools/neo_perf_report.py) help separate startup memory pressure from time spent on the GPU. Diagnostics now distinguish process commit, working set and remaining system commit. Device removal reports distinguish a missing progress counter from a recorded zero and flag repeated command list indices. If a crash leaves a `.partial` file, use the matching text report. Review logs for personal information before sharing. Keep memory dumps private.
+- **Launcher language.** The optional Windows launcher follows the Windows display language. It uses Simplified Chinese for zh-CN, zh-SG and zh-Hans, and English otherwise. Use `LarpNeo.exe --launcher-language zh-CN` or `--launcher-language en` to choose a language for one run. The default is `auto`. The game, F9 and F10 panels, release notes, raw diagnostic output and saved settings keep their original values.
+- **Pipeline preparation.** [Optional history reuse](tools/pipeline_seed.md) can prepare related mesh states before first use. The offline tool can also make a plan from an earlier wait log and matching local history. Prediction is off by default. It can add startup time and memory use and still miss a pipeline.
+- **First use of a pipeline.** Both packages set `pipeline_misses = wait` in `options.ini` so a missing graphics pipeline can hold the frame until it is ready. The optional `worker` setting can omit affected draws while the pipeline compiles during play. This can cause visible gaps. Use `wait` for a visual comparison.
+- **Texture sampling.** When a shader supplies a minimum mip level, the translator preserves it when deriving an explicit level from cube gradients or from vertex and mesh samples.
+- **Crash reports.** GPU removal reports distinguish auxiliary command lists from the primary list. A match identifies a possible owner. It does not prove which command caused a fault.
+- **Graphics.** The C++ renderer checks device format support, clears retired descriptors and orders graphics queue work with presentation. Neo uses SDK-compatible shader metadata on AMD and Intel, and when a device reports both an NVIDIA vendor ID and support for 64-lane waves. When a mesh exceeds the SDK output limit, Neo can remove fields that the matching pixel shader never reads. When the inputs for frame generation are invalid, Neo presents the original frame. Driver hangs remain under investigation.
+- **Audio.** The XMA decoder preserves queued input order across refills and handles a frame split across two queued packets when their lengths match. The decoder holds audio allocations through completion. Convolution ignores non-finite input and the optional DSP worker records a ticket before publishing each command. The decoder checks its input and output buffers. A bad pitch value can no longer carry over into the next converted packet. Timing logs count commands that take longer than one 256-frame interval at 48 kHz. Audio dropouts remain under investigation.
+- **Diagnostics.** [Pass timing](tools/neo_pass_report.py) and [memory reports](tools/neo_perf_report.py) help separate startup memory pressure from time spent on the GPU. Diagnostics distinguish process commit, working set and remaining system commit. Sampled pipeline waits now identify the frame and separate the waiting thread’s driver calls from cumulative totals. Device removal reports distinguish a missing progress counter from a recorded zero and flag repeated command list indices. If a crash leaves a `.partial` file, use the matching text report. Review logs for personal information before sharing. Keep memory dumps private.
 
 <details>
 <summary>Development settings for comparisons</summary>
@@ -23,7 +31,7 @@ These settings apply to the development source. Change one setting at a time and
 | `LARP_SHADER_OPT=grouped` | Group translation retries for complex shaders. Compare preparation time with equivalent caches. |
 | `LARP_HEAP_FIRST_LANE=1` | On AMD only, try using one lane for uniform pixel shader descriptor indices. Check for missing textures, flicker and changes in frame time. |
 | `LARP_D3D12_DRED=1` | Request Direct3D breadcrumbs and page fault information before device creation. Use this for a device loss report. Recording can affect performance. |
-| `LARP_DXIL_LAYOUT=original` | Compare the previous container metadata on AMD or Intel. |
+| `LARP_DXIL_LAYOUT=original` | Compare the previous shader metadata on AMD, Intel or a device reporting NVIDIA with a maximum wave size of 64. |
 | `LARP_NO_LIVE_QUADS=all` | Discard pixels early. This is the default on native Windows with Intel graphics. Use `0` to disable it or a comma-separated list of 16-digit hexadecimal program hashes to target specific programs. Compare foliage and cutout edges. |
 | `LARP_COMMITTED_GUARD=1` | Read committed triangle data only for a triangle hit. Native Windows on Intel enables this by default. Use `0` to compare. |
 | `LARP_EXPOSURE_WAIT=1` | Order the histogram and metering passes. Intel defaults to both waits on native Windows and the histogram wait under Wine. Use `0` to disable both. |
@@ -36,7 +44,7 @@ These settings apply to the development source. Change one setting at a time and
 
 ### Contributors to this update
 
-Thanks to the authors of these 34 pull requests. The table describes the changes we carried into the C++ implementation.
+Thanks to the authors of these 42 pull requests. The table describes the changes we carried into the C++ implementation.
 
 | PR | Contributor | What landed |
 | --- | --- | --- |
@@ -74,6 +82,16 @@ Thanks to the authors of these 34 pull requests. The table describes the changes
 | [#169](https://github.com/larpcity/larpcity-neo/pull/169) | [maple-quartz18](https://github.com/maple-quartz18) | Let users turn five shadow effects off together from the F10 menu. |
 | [#227](https://github.com/larpcity/larpcity-neo/pull/227) | [leixner](https://github.com/leixner) | Compare recording thread priorities in alternating windows with `LARP_OPT_RECORD_PRIORITY=ab`. Restore the saved priorities between windows. |
 | [#353](https://github.com/larpcity/larpcity-neo/pull/353) | [al-elessar](https://github.com/al-elessar) | Read and write pipeline cache entries with long Windows paths. |
+| [#356](https://github.com/larpcity/larpcity-neo/pull/356) | [Assaf112](https://github.com/Assaf112) | Check Opus decoder handles and buffers in the optional wrapper. Neo also checks the same inputs in its C++ decoder. |
+| [#325](https://github.com/larpcity/larpcity-neo/pull/325) | [LiquidChrist](https://github.com/LiquidChrist) | Preserve the integer clamps in one compute shader implicated in an AMD driver crash. The safeguard also applies when a generic C++ build selects AMD. |
+| [#212](https://github.com/larpcity/larpcity-neo/pull/212) | [al-elessar](https://github.com/al-elessar) | Validate export tables when reading a D3D12 SDK version. |
+| [#275](https://github.com/larpcity/larpcity-neo/pull/275) | [Excaliburcccc](https://github.com/Excaliburcccc) | Add an optional Simplified Chinese interface for the Windows launcher. |
+| [#121](https://github.com/larpcity/larpcity-neo/pull/121) | [RedactedMule](https://github.com/RedactedMule) | Track candidate skin texture bindings for debug reports. This does not change how faces render. |
+| [#369](https://github.com/larpcity/larpcity-neo/pull/369) | [Assaf112](https://github.com/Assaf112) | Check flat map capacity arithmetic before growing. |
+| [#370](https://github.com/larpcity/larpcity-neo/pull/370) | [Assaf112](https://github.com/Assaf112) | Preserve descriptor table tracking at the address limit. |
+| [#377](https://github.com/larpcity/larpcity-neo/pull/377) | [popcoinm8-stack](https://github.com/popcoinm8-stack) | Wait for steady inputs before resuming Streamline frame generation after a gap. Independently identified the missing gameplay meter callbacks and supplied regression coverage. |
+
+For two compute shaders that reuse the same lanes for different values, the translator now retries a refused conversion only when it can match the saved masks to their restores. This adapts work by Bruno Magalhães in [upstream #432](https://github.com/larpcity/larp/pull/432) and rufi in [upstream #5459](https://github.com/larpcity/larp/pull/5459).
 
 [mariocjun](https://github.com/mariocjun) identified the meter callback in [#346](https://github.com/larpcity/larpcity-neo/pull/346) that now drives the recording priority comparison.
 

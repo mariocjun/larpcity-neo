@@ -179,7 +179,14 @@ SubmitCalls real_submit_calls() noexcept {
     if (FAILED(hr)) return std::unexpected(error_from_thread(static_cast<i32>(hr)));
     return {};
   };
-  r.wait_event = [](Host& h) { WaitForSingleObject(static_cast<HANDLE>(h.event), INFINITE); };
+  r.wait_event = [](Host& h) -> std::expected<u64, WinError> {
+    const DWORD status = WaitForSingleObject(static_cast<HANDLE>(h.event), INFINITE);
+    if (status != WAIT_OBJECT_0) {
+      const HRESULT hr = status == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_UNEXPECTED;
+      return std::unexpected(error_from_hresult(static_cast<i32>(hr)));
+    }
+    return static_cast<ID3D12Fence*>(h.fences[queues::kGraphics])->GetCompletedValue();
+  };
   r.removed = [](Host& h) { return FAILED(h.device->GetDeviceRemovedReason()); };
   r.now_us = [] { return now_us(); };
   r.say = [](bool error, std::string_view text) {

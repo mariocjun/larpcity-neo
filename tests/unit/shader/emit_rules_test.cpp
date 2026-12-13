@@ -16,6 +16,7 @@
 
 #include "check.h"
 #include "larp/core/platform.h"
+#include "larp/shader/emit/bitcode.h"
 #include "larp/shader/emit/by_hash.h"
 #include "larp/shader/emit/dense.h"
 #include "larp/shader/emit/emit.h"
@@ -51,6 +52,61 @@ TEST(emit_table_bias_profile) {
   }
   for (u32 item : {0x8000'0000u, 0x8000'0001u, 0x87ff'f000u, 0xffff'ffffu})
     CHECK(res::pack_bias(item, 12) == item);
+}
+
+TEST(emit_sample_level_keeps_the_instruction_minimum_lod) {
+  // The same vertex shader reads a texture, then exports the sample and
+  // the three constants as its position. Only the final address register
+  // changes. Without _cl that byte is padding, so both translations match.
+  const auto lower = [](u32 opcode, u32 last, std::vector<u8>& dxil) {
+    std::vector<u32> words{
+        0xBE81'0380, 0xF40C'0400, 0xFA00'0000,  // SRV in s[16:23] from table s0
+        0xBE83'0380, 0xF408'0601, 0xFA00'0000,  // sampler in s[24:27] from table s2
+        0x7E02'0280, 0x7E04'02F4, 0x7E06'02F2,  // v1 = 0, v2 = 2, v3 = 1
+    };
+    const u32 image = 0xF000'0100u | (opcode << 18);
+    if (opcode == 0x22 || opcode == 0x23) {
+      // Cube, gradients (1,0) and (0,1), coordinates (1,1,0), then clamp.
+      words.insert(words.end(), {image | 0x1Cu, 0x00C4'0403, 0x0303'0101, 0x0103u | (last << 16)});
+    } else if (opcode == 0x25 || opcode == 0x26) {
+      // 2D, bias 1, coordinates (0,2), then clamp.
+      words.insert(words.end(), {image | 0x0Au, 0x00C4'0403, 0x0201u | (last << 16)});
+    } else {
+      // 2D, coordinates (0,2), then clamp.
+      words.insert(words.end(), {image | 0x0Au, 0x00C4'0401, 2u | (last << 8)});
+    }
+    words.insert(words.end(), {0xF800'08CF, 0x0302'0104, 0xBF81'0000});  // exp pos0 v4,v1,v2,v3, end
+    shader::NativeProgram n;
+    n.stage = shader::HwStage::Vs;
+    n.io = shader::VsIo{};
+    n.vgprs = 5;
+    n.layout = {{shader::RootType::Table, 0, 1, 0, 0, 0}, {shader::RootType::Table, 0, 1, 0, 2, 1}};
+    n.used = {{shader::ResourceType::Srv, shader::RootType::Table, 0, 0, 0, 8, 0, 0},
+              {shader::ResourceType::Sampler, shader::RootType::Table, 0, 0, 0, 4, 2, 1}};
+    n.code.resize(words.size() * sizeof(u32));
+    std::memcpy(n.code.data(), words.data(), n.code.size());
+    const auto p = ir::build(n.code, false, n.vgprs);
+    REQUIRE(p);
+    const auto st = shader::structure::structure(*p);
+    const auto io = shader::io::raise(*p, n);
+    REQUIRE(st && io);
+    const auto res = shader::resource::track(*p, n.layout, n.stage, &*st);
+    REQUIRE(res);
+    const em::container::SigElement pos{"SV_Position", 0, 3, 9, 4, 0, 0, 4, 15, false};
+    const auto out = em::lower::lower({n, *p, *st, *io, *res, {}, {pos}, {}});
+    REQUIRE(out && !out->dxil.empty());
+    dxil = out->dxil;
+  };
+  // image_sample, image_sample_b and image_sample_d, each with and without _cl.
+  for (const u32 plain : {0x20u, 0x25u, 0x22u}) {
+    std::vector<u8> a, b, low, high;
+    lower(plain, 1, a);
+    lower(plain, 2, b);
+    CHECK(a == b);
+    lower(plain + 1, 1, low);
+    lower(plain + 1, 2, high);
+    CHECK(low != high);
+  }
 }
 
 TEST(emit_table_cbv_fixed_and_computed) {
@@ -225,6 +281,26 @@ TEST(emit_sdk_layout_defaults_follow_the_selected_adapter) {
     CHECK(!em::sdk_layout_for(vendor, "original"));
     CHECK(!em::sdk_layout_for(vendor, "unknown"));
   }
+}
+
+TEST(emit_wave64_metadata_follows_positive_capability_only) {
+  using Vendor = em::HostVendor;
+  for (const Vendor vendor : {Vendor::Other, Vendor::Nvidia, Vendor::Amd, Vendor::Intel}) {
+    for (const u32 lanes : {0u, 16u, 32u, 64u, 128u}) {
+      const bool mixed = vendor == Vendor::Nvidia && lanes == 64;
+      CHECK(em::nvidia_wave64(vendor, lanes) == mixed);
+      CHECK(em::sdk_layout_for(vendor, {}, lanes) == (mixed || vendor == Vendor::Amd || vendor == Vendor::Intel));
+      CHECK(em::sdk_layout_for(vendor, "sdk", lanes));
+      CHECK(!em::sdk_layout_for(vendor, "original", lanes));
+      Blake3 plain, effective;
+      em::hash_wave_profile(effective, vendor, lanes);
+      CHECK((plain.finish256() != effective.finish256()) == mixed);
+    }
+  }
+  const auto saved = em::host_max_wave();
+  em::set_host_max_wave(32);
+  CHECK(em::with_lane_pairs([] { return em::host_max_wave() == 32 && !em::host_uses_wave32(); }));
+  em::set_host_max_wave(saved);
 }
 
 TEST(emit_adapter_vendor_and_fog_scope) {
@@ -473,7 +549,7 @@ TEST(emit_sdk_layout_rekeys_after_adapter_selection) {
   const auto program = cs_program(false, {32, 1, 1});
   for (const Vendor vendor : {Vendor::Other, Vendor::Amd, Vendor::Nvidia, Vendor::Intel, Vendor::Amd, Vendor::Other}) {
     em::set_host_vendor(vendor);
-    const bool sdk = em::sdk_layout_for(vendor, setting);
+    const bool sdk = em::sdk_layout_for(vendor, setting, em::host_max_wave());
     auto options = em::translation_options();
     CHECK(options.sdk_layout == sdk);
     std::vector<u64> tags;
@@ -487,19 +563,67 @@ TEST(emit_sdk_layout_rekeys_after_adapter_selection) {
 }
 
 TEST(emit_rules_amd_integer_call_isolation) {
+  namespace bc = larp::shader::emit::bitcode;
+  using Vendor = em::HostVendor;
+  struct Restore {
+    Vendor vendor = em::host_vendor();
+    u32 max_wave = em::host_max_wave();
+    ~Restore() {
+      em::set_host_vendor(vendor);
+      em::set_host_max_wave(max_wave);
+    }
+  } restore;
+
+  // Both copies of the clamp feed the output. Use the same merge walk
+  // with and without reuse, so each module has the same helper constants.
+  const auto build = [](u64 hash, bool twice, bool reuse) {
+    const bh::EnteredHash entered(hash);
+    bc::Module m;
+    const auto w = m.int_ty(32), empty = m.void_ty();
+    m.function("main", m.func_ty(empty, {}), std::nullopt, true);
+    const auto input = m.function("input", m.func_ty(w, {}), bc::Attr::ReadNone, false);
+    const auto clamp = m.function("dx.op.binary.i32", m.func_ty(w, {w, w, w}), bc::Attr::ReadNone, false);
+    const auto sink = m.function("output", m.func_ty(empty, {w, w}), bc::Attr::NoUnwind, false);
+    m.new_block();
+    const auto x = m.call(0, input, {});
+    const auto umin = [&] { return m.call(0, clamp, {m.i32_const(40), x, m.i32_const(4095)}); };
+    const auto first = umin();
+    const auto second = twice ? umin() : first;
+    m.call(0, sink, {first, second});
+    m.terminate(0, bc::Term::ret());
+    m.optimise(bc::opt::kLoads | (reuse ? bc::opt::kReuse : 0u));
+    return m.write();
+  };
   const auto program = cs_program(false, {32, 1, 1});
   constexpr u64 affected = 0xc1ee'e35d'bc50'a9efull;
-  std::vector<u64> tags;
-  const auto key = digest(affected, &program, true, &tags);
-  const auto other = digest(affected ^ 1, &program, true);
-  CHECK(!bh::keep_integer_calls(affected ^ 1));
+  const auto merged = build(affected, false, false);
+  const auto separate = build(affected, true, false);
+  REQUIRE(merged && separate && merged != separate);
+  struct Adapter {
+    Vendor vendor;
+    u32 max_wave;
+  };
+  constexpr Adapter cases[] = {
+      {Vendor::Other, 64}, {Vendor::Amd, 0},     {Vendor::Nvidia, 32}, {Vendor::Nvidia, 64},
+      {Vendor::Nvidia, 0}, {Vendor::Intel, 64}, {Vendor::Nvidia, 128}, {Vendor::Amd, 64},
+  };
+  for (const auto [vendor, lanes] : cases) {
+    em::set_host_vendor(vendor);
+    em::set_host_max_wave(lanes);
 #ifdef LARP_CPP_AMD
-  CHECK(bh::keep_integer_calls(affected));
-  CHECK(has(tags, 26) && key != other);
+    constexpr bool keep = true;
 #else
-  CHECK(!bh::keep_integer_calls(affected));
-  CHECK(!has(tags, 26) && key == other);
+    const bool keep = vendor == Vendor::Amd || (vendor == Vendor::Nvidia && lanes == 64);
 #endif
+    std::vector<u64> tags;
+    const auto key = digest(affected, &program, true, &tags);
+    const auto other = digest(affected ^ 1, &program, true);
+    CHECK(bh::keep_integer_calls(affected) == keep);
+    CHECK(!bh::keep_integer_calls(affected ^ 1));
+    CHECK(has(tags, 26) == keep && (key != other) == keep);
+    CHECK(build(affected, true, true) == (keep ? separate : merged));
+    CHECK(build(affected ^ 1, true, true) == merged);
+  }
 }
 
 TEST(emit_join_retries_revisit_dependent_failure_reasons) {
@@ -1226,4 +1350,47 @@ TEST(emit_shadow_rules_nvidia_cascades_and_rounded_point_samples) {
   CHECK(lower_point_sample(true, kClamp, u32{1} << 20) == lower_point_sample(false, kClamp, u32{1} << 20));
   CHECK(lower_point_sample(true, kClamp, u32{1} << 22) == lower_point_sample(false, kClamp, u32{1} << 22));
   CHECK(lower_point_sample(true, kClamp, u32{2} << 26) == lower_point_sample(false, kClamp, u32{2} << 26));
+}
+
+// Adapted from the synthetic divergent-mask test in upstream #5459.
+TEST(emit_wave64_reused_parked_mask_keeps_the_two_halves_together) {
+  // Compare the thread id to a root constant and enter with part of EXEC.
+  // Save ~VCC as two parked scalars, restore them, reuse lane 4 alone,
+  // select using the restored mask and store the result to a raw UAV.
+  const u32 words[] = {
+      0xBE85'0380, 0xF408'0202, 0xFA00'0000, 0x7D88'0000, 0xBE94'246A, 0xBF88'0010,
+      0xBE98'086A, 0xD761'000A, 0x0001'0818, 0xD761'000A, 0x0001'0A19, 0x7E04'0281,
+      0xD760'001A, 0x0001'090A, 0xD760'001B, 0x0001'0B0A, 0xD761'000A, 0x0001'081E,
+      0xD760'001F, 0x0001'090A, 0xD501'0001, 0x0069'0280, 0x88FE'147E,
+      0xE070'0000, 0x8002'0100, 0xBF81'0000,
+  };
+  shader::NativeProgram n;
+  n.stage = shader::HwStage::Cs;
+  n.wave64 = true;
+  n.vgprs = 16;
+  n.io = shader::ComputeIo{5u << 1, {64, 1, 1}};
+  n.layout = {{shader::RootType::Constants, 0, 4, 0, 0, 0}, {shader::RootType::Table, 0, 1, 0, 4, 1}};
+  n.used = {{shader::ResourceType::Uav, shader::RootType::Table, 0, 0, 0, 4, 4, 1}};
+  n.code.resize(sizeof(words));
+  std::memcpy(n.code.data(), words, sizeof(words));
+  struct Restore {
+    u32 wave;
+    ~Restore() { em::set_host_max_wave(wave); }
+  } restore{em::host_max_wave()};
+  em::set_host_max_wave(64);
+  const auto p = ir::build(n.code, true, n.vgprs, true);
+  REQUIRE(p);
+  const auto st = shader::structure::structure(*p);
+  const auto io = shader::io::raise(*p, n);
+  REQUIRE(st && io);
+  const auto res = shader::resource::track(*p, n.layout, n.stage, &*st);
+  REQUIRE(res);
+  const auto out = em::emit(shader::Container{}, n, *p, *st, *io, *res);
+  REQUIRE(out && !out->dxil.empty());
+#ifdef _WIN32
+  if (auto validator = em::Validator::load(em::Validator::default_path())) {
+    auto dxil = out->dxil;
+    CHECK(validator->validate(dxil).has_value());
+  }
+#endif
 }

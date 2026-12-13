@@ -54,10 +54,12 @@ TEST(gpu_shader_replace_apply) {
 
   gpu::HostShader host;
   host.half_accesses = 7;
+  host.constant_reads.push_back({1, 2, 24, 3});
   host.lds_meetings = {1, 2};
   const std::string* path = sr::apply("0123456789abcdef", "compute", host);
   CK(path != nullptr && *path == "C:\\sr\\0123456789abcdef.compute.dxil");
   CK(host.dxil == std::vector<u8>{1, 2, 3, 4} && host.half_accesses == 0 && host.lds_meetings[1] == 0);
+  CK(host.constant_reads.empty());
   CK(sr::heap_structures("0123456789abcdef") && !sr::heap_structures("fedcba9876543210"));
   CK(sr::apply("fedcba9876543210", "compute", host) == nullptr);
   CK(!g_lines.empty() && g_lines.back().starts_with("I:shader replaced hash=0123456789abcdef stage=compute"));
@@ -68,7 +70,10 @@ TEST(gpu_shader_replace_apply) {
 
   // The 2M-slot heap takes the wide variant only: there is none.
   gpu::descriptor::set_view_heap_limit((u32{1} << 21) - 1);
+  host.constant_reads.push_back({2, 1, 32, 0});
+  const auto unmodified = host;
   CK(sr::apply("0123456789abcdef", "compute", host) == nullptr);
+  CK(host == unmodified);
   CK(sr::file("0123456789abcdef", "compute") == nullptr);
 
   sr::detail::forget_heap_for_tests();

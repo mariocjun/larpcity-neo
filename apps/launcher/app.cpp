@@ -50,7 +50,7 @@ struct Build {
   void group(std::string_view words) { add(Kind::Group, words); }
   void text(std::string_view words) { add(Kind::Text, words); }
   void dim(std::string_view words) { add(Kind::Dim, words); }
-  void mono(std::string_view words) { add(Kind::Mono, words); }
+  void mono(std::string_view words, bool localize = false) { add(Kind::Mono, words).localize = localize; }
   void banner(std::string_view words, Tone tone) { add(Kind::Banner, words).tone = tone; }
   void fact(std::string_view label, std::string_view value) { add(Kind::Fact, label).note = wide(value); }
   Item& button(std::string_view id, std::string_view words, bool enabled = true, bool primary = false) {
@@ -468,7 +468,7 @@ ui::Sheet sheet_copy(const State& s) {
   if (!s.copy_plan.lines.empty()) {
     std::string lines;
     for (const std::string& line : s.copy_plan.lines) lines += (lines.empty() ? "" : "\n") + line;
-    b.mono(lines);
+    b.mono(lines, true);  // the launcher's copy preview, not external tool output
   } else if (s.copy_plan.error.empty()) {
     b.text("There is nothing to copy from that folder.");
   }

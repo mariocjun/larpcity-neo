@@ -158,7 +158,10 @@ void stand_tables() {
     note(std::format("event {}", value));
     return {};
   };
-  k.wait_event = [](ho::Host&) { note("wait"); };
+  k.wait_event = [](ho::Host&) -> std::expected<u64, ho::WinError> {
+    note("wait");
+    return u64{5};
+  };
   k.removed = [](ho::Host&) { return false; };
   k.now_us = [] { return u64{0}; };
   k.say = [](bool, std::string_view) {};
@@ -250,6 +253,55 @@ TEST(gpu_host_submit_waited_for) {
         "settle 2\nlists 2\nevent 5\nwait\nhand_back\nread_backs 1\nwrite 1 8\nread_backs 2\nwrite 2 8\n"
         "bury, lock free 1\n");
   CHECK(ho::retirement().finished.load() == ho::retirement().started.load());
+  g_host = nullptr;
+}
+
+TEST(gpu_host_submit_uncertain_wait_never_publishes_completion) {
+  const Saved saved;
+  stand_tables();
+  ho::Host host;
+  g_host = &host;
+  const auto runs = lists(1);
+  const auto base = ho::submit_calls();
+  const u64 before = ho::started();
+  ho::retirement().finished.store(before);
+  auto check_failure = [&](ho::SubmitCalls k, const char* expected) {
+    k.fail = [](std::string what) {
+      if (what.starts_with("waiting for graphics fence 5 failed")) note("wait failed");
+      else if (what.starts_with("graphics fence event woke at 4")) note("early");
+      else if (what.starts_with("host GPU device removed")) note("removed");
+      else note("unexpected failure");
+    };
+    k.removal_data = [](const ho::Host&, Runs) {
+      note("removal data");
+      return std::string{};
+    };
+    ho::set_submit_calls(k);
+    g_log.clear();
+    CHECK(!ho::submit(host, runs, false, false, 0, {}).has_value());
+    CHECK(g_log == std::string("settle 2\nlists 1\nevent 5\nwait\n") + expected);
+    CHECK(ho::finished() == before && lock_free(host));
+  };
+  auto k = base;
+  k.wait_event = [](ho::Host&) -> std::expected<u64, ho::WinError> {
+    note("wait");
+    return std::unexpected(ho::error_from_hresult(-1));
+  };
+  check_failure(k, "wait failed\n");
+  k.wait_event = [](ho::Host&) -> std::expected<u64, ho::WinError> {
+    note("wait");
+    return u64{4};
+  };
+  check_failure(k, "early\n");
+  k.wait_event = [](ho::Host&) -> std::expected<u64, ho::WinError> {
+    note("wait");
+    return ~u64{0};
+  };
+  check_failure(k, "removal data\nremoved\n");
+  k = base;
+  k.removed = [](ho::Host&) { return true; };
+  check_failure(k, "removal data\nremoved\n");
+  ho::retirement().started.store(before);
   g_host = nullptr;
 }
 

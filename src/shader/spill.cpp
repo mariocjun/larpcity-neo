@@ -63,14 +63,14 @@ std::unordered_set<u32> values_read(const Program& p, const std::vector<std::vec
 }
 }  // namespace
 
-std::expected<Program, ShaderError> build(const NativeProgram& native) {
+std::expected<Program, ShaderError> build(const NativeProgram& native, bool pair_reused) {
   trace::record_rule(trace::RuleId::P3_SsaSpill);
   // The code as the hardware runs it: each render target's export patched for its full
   // 32-bit format, and what emit/by_hash replaces.
   const auto patched = native.patched_code();
   if (!patched) return std::unexpected(ShaderError::malformed(kPatchPastCode));
   const std::vector<u8>& code = *patched;
-  auto p = ir::build(code, native.wave64, native.vgprs);
+  auto p = ir::build(code, native.wave64, native.vgprs, pair_reused);
   if (!p) return p;
   user_data(*p, native);
   return p;

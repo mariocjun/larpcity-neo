@@ -475,11 +475,37 @@ TEST(switch_on_cpp_fills_every_entry) {
   shader::emit::set_host_vendor(saved);
   CK(t.build(&again) && again == id);
 
+  // The adapter identity may arrive before its wave limits. A failed
+  // probe and a confirmed 64-lane device both lower without wave32.
+  const u32 old_wave = shader::emit::host_max_wave();
+  shader::emit::set_host_vendor(Vendor::Nvidia);
+  std::array<u8, 32> unknown{}, narrow{}, wide{};
+  shader::emit::set_host_max_wave(0);
+  CK(t.build(&unknown));
+  shader::emit::set_host_max_wave(32);
+  CK(t.build(&narrow));
+  shader::emit::set_host_max_wave(64);
+  CK(t.build(&wide));
+  CK(unknown != narrow && unknown != wide && narrow != wide);
+  shader::emit::set_host_max_wave(0);
+  CK(t.build(&again) && again == unknown);
+  shader::emit::set_host_max_wave(old_wave);
+  shader::emit::set_host_vendor(saved);
+  CK(t.build(&again) && again == id);
+
   // descriptor's view limits are emit's now.
+  const u32 old_heap = lg::descriptor::view_heap_limit();
+  const u32 old_title = lg::descriptor::view_title_limit();
   lg::descriptor::set_view_heap_limit(1234);
   CK(shader::emit::shader::view_heap_limit() == 1234 && lg::descriptor::view_heap_limit() == 1234);
   lg::descriptor::set_view_title_limit(567);
   CK(shader::emit::shader::view_title_limit() == 567 && lg::descriptor::view_title_limit() == 567);
+  if (old_heap != 1234 || old_title != 567) {
+    CK(t.build(&again) && again != id);
+  }
+  lg::descriptor::set_view_heap_limit(old_heap);
+  lg::descriptor::set_view_title_limit(old_title);
+  CK(t.build(&again) && again == id);
 
   // The runtime's entries answer as the modules do.
   const hle::GpuHooks& h = hle::gpu_hooks();

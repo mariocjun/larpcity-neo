@@ -482,6 +482,8 @@ struct Inputs {
   bool vectors_jittered = false;
   bool vectors_at_output = false;
   std::optional<Camera> camera;
+  // Depth and motion can have different active areas. Each must fit its own copy.
+  [[nodiscard]] bool valid_sampling_inputs() const noexcept;
   // What View::of reads of them.
   [[nodiscard]] ViewInputs view_inputs() const noexcept { return ViewInputs{planes, fov, depth_inverted}; }
 };

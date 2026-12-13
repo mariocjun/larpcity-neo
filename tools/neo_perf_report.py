@@ -12,7 +12,14 @@ more, 1500 unless --draws says otherwise), from a Neo or a regular build's log:
   card memory           the system's budget and the use of the card's own memory, the PC's shared memory
   Reflex                how long the title's update thread was held before a tick
   streamed memory       the pager's refusals a minute
-  pipelines             draws that waited for their pipeline in play; the start's time for the kept ones
+  pipelines             sampled waits and warmup timing. JSON pipeline_wait_records contains the
+                        fields observed per wait. Totals are cumulative across title threads.
+                        title_creations counts only successful driver calls on the thread that
+                        claimed this make. Driver timings exclude failed attempts and queue time.
+                        accepted_blobs separates lookups of file-backed or in-memory data
+                        from time in the successful creation callback. A file read may hit
+                        the OS cache. Overlapping scopes need not be serialized by the driver.
+                        Older split records without a common nth cannot be joined reliably.
   in-run A/B records    per-switch comparisons for explicit transitions in timed text logs
                         (0207, #227 and #346). Each run and switch is scored separately.
                         JSON uses ab for one comparison and ab_runs for several. The first
@@ -54,7 +61,17 @@ DEVICE_COUNTERS = ("working_set_mib", "private_mib", "private_ws_mib", "shared_c
                    "available_mib", "system_commit_mib", "system_limit_mib", "headroom_mib")
 REFLEX = re.compile(r"Reflex: \d+ sleeps before a game tick since the last line, ([\d.]+) ms on average")
 PAGER = re.compile(r"streamed memory: (\d+) refusals of [\d.]+ MB in all .*? in the last 60 s")
-WAIT = re.compile(r"waited for its pipeline in play ms=(\d+)")
+WAIT_HEAD = "waited for its pipeline in play"
+WAIT = re.compile(r"\b(pipeline wait identity|pipeline wait driver totals|pipeline wait title creations|"
+                  r"pipeline wait accepted blobs|"
+                  r"waited for its pipeline in play(?: \(created in play\))?) (?=\w+=)")
+WAIT_FIELD = re.compile(r'(?:^|\s)(\w+)=("[^"]*"|\[[^\]]*\]|\S+)')
+WAIT_TITLE = ("wait_from_blob", "wait_compiled", "wait_blob_driver_us", "wait_compile_driver_us")
+WAIT_ACCEPTED = ("wait_blob_file", "wait_blob_memory", "wait_blob_lookup_us", "wait_blob_create_us",
+                 "wait_blob_other_scopes")
+WAIT_COUNTS = ("created_in_play", "created_in_play_from_blob", "created_in_play_compiled")
+WAIT_TIMES = ("from_blob_driver_ms", "from_blob_longest_ms", "compiled_driver_ms", "compiled_longest_ms",
+              "blocked_ms_total")
 BUILD = re.compile(r"larp build (\S+)")
 ADAPTER = re.compile(r"selected high-performance adapter adapter=\"?(.+?)\"? vendor=")
 QUEUED = re.compile(r"^(\S+?)Z? .*creations in earlier runs are queued listed=(\d+)")
@@ -260,13 +277,71 @@ def ab_reports(windows: list[dict], draws: int, orphans: int) -> dict:
     return result
 
 
+def wait_fields(tail: str) -> dict:
+    fields = {}
+    for key, value in WAIT_FIELD.findall(tail):
+        value = value.strip('"')
+        if key in ("ms", "nth", "frame", *WAIT_COUNTS, *WAIT_TITLE, *WAIT_ACCEPTED) and re.fullmatch(r"[0-9]{1,20}", value):
+            fields[key] = int(value)
+        elif key in WAIT_TIMES and re.fullmatch(r"[0-9]{1,20}(?:\.[0-9]+)?", value):
+            fields[key] = float(value)
+        elif key in ("made_by_this_thread", "compute", "lasting", "quad") and value in ("true", "false"):
+            fields[key] = value == "true"
+        elif key in ("pso", "base_pso") and re.fullmatch(r"[0-9a-fA-F]{32}", value):
+            fields[key] = value.lower()
+        elif key == "shaders" and re.fullmatch(r"\[[a-z_]+ [0-9a-fA-F]{1,16}(?:, [a-z_]+ [0-9a-fA-F]{1,16})*\]", value):
+            fields[key] = value
+    return fields
+
+
+def pipeline_waits(records: list[tuple[int, str, dict]]) -> list[dict]:
+    # The old single-line format is self-contained. Early split C++ logs
+    # have unnumbered records, sometimes two headlines before either detail.
+    # Neither proximity nor the order of nth establishes a match.
+    groups: dict[tuple[int, int], dict] = {}
+    events = []
+    for run, kind, fields in records:
+        if kind == WAIT_HEAD and "ms" in fields:
+            events.append({"run": run, **fields})
+        if fields.get("nth"):
+            group = groups.setdefault((run, fields["nth"]), {})
+            group[kind] = fields if kind not in group else None
+
+    for event in events:
+        group = groups.get((event["run"], event.get("nth")), {})
+        if group.get(WAIT_HEAD):
+            for kind, fields in group.items():
+                if kind != WAIT_HEAD and fields and all(event.get(k, v) == v for k, v in fields.items()):
+                    event.update(fields)
+        # A blob hit in these totals may belong to any earlier title-thread
+        # creation. The worker another thread waited for is outside them.
+        totals = {k: event.pop(k) for k in (*WAIT_COUNTS, *WAIT_TIMES) if k in event}
+        if totals:
+            event["totals"] = totals
+        title = {k: event.pop(k) for k in WAIT_TITLE if k in event}
+        blobs = {k: event.pop(k) for k in WAIT_ACCEPTED if k in event}
+        if event.get("made_by_this_thread"):
+            if title:
+                event["title_creations"] = title
+            # A dropped line cannot supply a zero. Accept a complete sample
+            # if it agrees with any per-thread count and duration we have.
+            if len(blobs) == len(WAIT_ACCEPTED):
+                loaded = blobs["wait_blob_file"] + blobs["wait_blob_memory"]
+                created = blobs["wait_blob_create_us"]
+                if (loaded and loaded == title.get("wait_from_blob", loaded)
+                        and created <= title.get("wait_blob_driver_us", created)):
+                    event["accepted_blobs"] = blobs
+    return events
+
+
 def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) -> dict:
     """A JSON-serializable summary of one log's in-world windows, with its findings."""
     windows: list[dict] = []
     device: list[dict] = []
     pending = None  # the presents line comes before the frame line it belongs to
     refusals: list[int] = []
-    waits: list[int] = []
+    wait_parts: list[tuple[int, str, dict]] = []
+    wait_run = 1
     build = adapter = None
     queued_at = start = counts = None
     heap_line = perf_lines = 0
@@ -277,7 +352,11 @@ def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) ->
     for raw in log_text.splitlines():
         line = ANSI.sub("", raw)
         # The runner and GPU can both announce the build during a single startup.
-        if has_ab and (BUILD.search(line) or ADAPTER.search(line) or QUEUED.search(line)):
+        if (has_ab or wait_parts or counts is not None or queued_at is not None) and (
+                BUILD.search(line) or ADAPTER.search(line) or QUEUED.search(line)):
+            if wait_parts and wait_parts[-1][0] == wait_run:
+                wait_run += 1
+            counts = queued_at = None
             if windows and windows[-1]["run"] == run:
                 run += 1
             target = pending = last_end = None
@@ -309,9 +388,9 @@ def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) ->
         if "larp::perf" in line:
             perf_lines += 1
         if m := DEVICE_SAMPLE.search(line):
-            phase, adapter, elapsed, tail = m.groups()
+            phase, ordinal, elapsed, tail = m.groups()
             values = dict(re.findall(r"\b(\w+_mib)=(-?\d+)\b", tail))
-            row = {"phase": phase, "adapter": int(adapter), "interval_us": int(elapsed)}
+            row = {"phase": phase, "adapter": int(ordinal), "interval_us": int(elapsed)}
             for key in DEVICE_COUNTERS:
                 value = int(values.get(key, "-1"))
                 row[key] = value if value >= 0 else None
@@ -381,9 +460,14 @@ def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) ->
                 counts.update({name: int(value) for name, value in CACHE_COUNTS.findall(line)})
                 if m := WORKERS.search(line):
                     blobs = counts["loaded_with_blob"]
-                    compiled = counts.get("created_without_blob", 0)
+                    compiled = counts.get("created_without_blob")
+                    # Old complete one-line reports can account for all work.
+                    # A missing count in a split or damaged report is unknown.
+                    made = re.search(r"\bmade=(\d+)", line)
+                    if compiled is None and made and MADE.search(line) and "skipped_with_blob" in counts:
+                        compiled = int(made.group(1)) - blobs - counts["skipped_with_blob"]
                     counts["worker_ms_per_blob"] = (
-                        round(1000 * float(m.group(1)) / blobs, 1) if blobs and not compiled else None
+                        round(1000 * float(m.group(1)) / blobs, 1) if blobs and compiled == 0 else None
                     )
                     start = counts
             continue
@@ -391,7 +475,7 @@ def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) ->
             refusals.append(int(m.group(1)))
             continue
         if m := WAIT.search(line):
-            waits.append(int(m.group(1)))
+            wait_parts.append((wait_run, m.group(1), wait_fields(line[m.end():])))
             continue
         if not windows:
             continue
@@ -400,6 +484,8 @@ def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) ->
         elif m := REFLEX.search(line):
             windows[-1]["hold"] = float(m.group(1))
 
+    wait_records = pipeline_waits(wait_parts)
+    waits = [event["ms"] for event in wait_records]
     world = [w for w in windows if w["draws"] >= draws]
 
     def column(key: str) -> list[float]:
@@ -453,6 +539,12 @@ def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) ->
     def finding(code: str, message: str) -> None:
         result["findings"].append({"code": code, "message": message})
 
+    if waits:
+        result["pipeline_wait_records"] = wait_records
+        finding(
+            "PIPELINE_WAITS",
+            f"Logged {len(waits)} sampled pipeline waits in play. Longest logged wait {max(waits)} ms.",
+        )
     if not world:
         finding("NO_WORLD_WINDOWS", "No 5 s window in the world: nothing to say about frame time.")
         return result
@@ -493,12 +585,6 @@ def analyze(log_text: str, draws: int = 1500, load: list[dict] | None = None) ->
             f"(median; most {result['pager_refusals_a_minute_most'] / 1e6:.1f} million): a title thread retries "
             "at once on a lock.",
         )
-    if waits:
-        finding(
-            "PIPELINE_WAITS",
-            f"{len(waits)} draws or dispatches waited 250 ms or more for their pipeline in play, "
-            f"the longest {max(waits)} ms.",
-        )
     if start and start["worker_ms_per_blob"] is not None and start["loaded_with_blob"] >= 1000 \
             and start["worker_ms_per_blob"] >= 100:
         finding(
@@ -532,6 +618,23 @@ def render_text(report: dict) -> str:
             f"{n(report['use_high_mb'], ' MB')}, over in {n(report['over_budget_pct'], '%')} of the windows; "
             f"shared up to {n(report['shared_high_mb'], ' MB')}",
         ]
+    if report.get("pipeline_wait_records"):
+        longest = max(report["pipeline_wait_records"], key=lambda row: row["ms"])
+        details = " ".join(f"{key}={longest[key]}" for key in
+                           ("run", "nth", "frame", "pso", "quad", "base_pso", "made_by_this_thread", "shaders")
+                           if key in longest)
+        lines.append(f"  longest logged pipeline wait {longest['ms']} ms, {details}")
+        if title := longest.get("title_creations"):
+            lines.append("  successful driver calls by this waiter " + " ".join(f"{k}={v}" for k, v in title.items()))
+        if blobs := longest.get("accepted_blobs"):
+            lines.append(
+                f"  accepted cached pipelines, file {blobs['wait_blob_file']}, memory {blobs['wait_blob_memory']}, "
+                f"lookup {blobs['wait_blob_lookup_us']} us, creation callback {blobs['wait_blob_create_us']} us, "
+                f"other overlapping calls {blobs['wait_blob_other_scopes']}"
+            )
+        if totals := longest.get("totals"):
+            lines.append("  cumulative title-thread totals across waits, including earlier work "
+                         + " ".join(f"{k}={v}" for k, v in totals.items()))
     if report.get("device_memory"):
         lines.append("  device startup intervals, including setup and logging (MiB, - means unavailable)")
         for phase in report["device_memory"]:

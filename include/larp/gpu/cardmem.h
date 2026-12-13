@@ -133,12 +133,12 @@ void texture_drop_placed() noexcept;
 [[nodiscard]] std::string texture_drop_status();
 
 // Whether the streamed textures' heaps may grow by `bytes`: the use, with
-// what those heaps grew by since the frame's look, stays at or under the
-// target. With no figures, they may.
+// heap growth and approved placements since the frame's look, stays at
+// or under the target. With no figures, they may.
 [[nodiscard]] bool may_grow(u64 bytes);
 // Whether a copy of title memory of `bytes` may be made in the card's memory
 // instead of the PC's: with it the use stays under four fifths of the
-// budget. What was allowed since the frame's look is counted with the use.
+// budget. Count both streamed heap growth and earlier approvals.
 [[nodiscard]] bool may_place(u64 bytes);
 // An opt-in whole geometry buffer requires both known dedicated memory and
 // a current budget. A successful check charges this frame's placement quota.
@@ -195,13 +195,22 @@ inline constexpr u64 kGeometryWholeVram = u64{14} << 30;
 [[nodiscard]] constexpr bool geometry_whole_fits(u64 dedicated) noexcept {
   return dedicated >= kGeometryWholeVram;
 }
+// Count new heap blocks since the sample. Reusing space in an existing
+// heap costs no new bytes. A later system reading may include the growth
+// already, so take the greater of the two estimates.
+[[nodiscard]] constexpr Figures with_heap_growth(Figures f, u64 before, u64 now, u64 live_used = 0) noexcept {
+  const u64 growth = now > before ? now - before : 0;
+  f.used = growth > ~u64{0} - f.used ? ~u64{0} : f.used + growth;
+  if (live_used > f.used) f.used = live_used;
+  return f;
+}
 // may_grow's and may_place's rules on figures.
 // Check remaining headroom one term at a time. Summing unsigned byte counts can wrap before the comparison.
 [[nodiscard]] constexpr bool within_limit(u64 used, u64 pending, u64 bytes, u64 limit) noexcept {
   return used <= limit && pending <= limit - used && bytes <= limit - used - pending;
 }
-[[nodiscard]] constexpr bool may_grow_by(const Figures& f, u64 grown, u64 bytes) noexcept {
-  return within_limit(f.used, grown, bytes, f.target());
+[[nodiscard]] constexpr bool may_grow_by(const Figures& f, u64 pending, u64 bytes) noexcept {
+  return within_limit(f.used, pending, bytes, f.target());
 }
 [[nodiscard]] constexpr bool may_grow_to_target(u64 used, u64 grown, u64 bytes, u64 target) noexcept {
   return within_limit(used, grown, bytes, target);

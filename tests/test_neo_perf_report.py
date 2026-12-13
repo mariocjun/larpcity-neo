@@ -78,6 +78,17 @@ def ab_window(index, ms, *markers, draws=6000):
 
 
 class NeoPerfReportTests(unittest.TestCase):
+    def test_device_sample_ordinal_does_not_override_adapter_name(self):
+        selected = 'INFO host: selected high-performance adapter adapter="Arc B580" vendor=0x8086\n'
+        sample = "INFO host: device memory: phase=create adapter=1 interval_us=843 working_set_mib=41\n"
+        for trace in (selected + sample, sample + selected, sample + selected + sample):
+            with self.subTest(trace=trace):
+                report = analyze(trace)
+                self.assertEqual(report["adapter"], "Arc B580")
+                self.assertEqual(report["device_memory"][0]["adapter"], 1)
+                self.assertIn("card Arc B580", render_text(report))
+        self.assertIsNone(analyze(sample)["adapter"])
+
     def test_device_startup_counters_are_separate_from_frame_and_card_memory(self):
         trace = (
             "INFO host: device memory: phase=begin adapter=0 interval_us=0 working_set_mib=-1 private_mib=-1 "
@@ -196,6 +207,139 @@ class NeoPerfReportTests(unittest.TestCase):
         self.assertEqual((report["pipeline_waits_in_play"], report["pipeline_wait_longest_ms"]), (1, 680))
         self.assertIn("PAGER_SPIN", codes(report))
         self.assertIn("PIPELINE_WAITS", codes(report))
+
+    def test_inline_pipeline_wait_retains_identity_and_cumulative_cache_evidence(self):
+        key = "7a" * 16
+        log = (
+            "INFO gpu: a draw or dispatch waited for its pipeline in play ms=1810 made_by_this_thread=true "
+            f"compute=false lasting=false shaders=[mesh aa, pixel bb] nth=1 frame=900 pso={key} quad=false "
+            "created_in_play=48 created_in_play_from_blob=48 from_blob_driver_ms=2100.4 from_blob_longest_ms=1807.4 "
+            "created_in_play_compiled=0 compiled_driver_ms=0.0 compiled_longest_ms=0.0 blocked_ms_total=2102.23\n"
+        )
+        report = analyze(log)
+        row, = report["pipeline_wait_records"]
+        self.assertEqual((row["frame"], row["pso"], row["shaders"]), (900, key, "[mesh aa, pixel bb]"))
+        self.assertFalse(row["quad"])
+        self.assertEqual(row["totals"]["from_blob_longest_ms"], 1807.4)
+        self.assertEqual(row["totals"]["created_in_play_compiled"], 0)
+        self.assertNotIn("created_in_play_from_blob", row)
+        self.assertIn("cumulative title-thread totals", render_text(report))
+        self.assertIn("PIPELINE_WAITS", codes(report))  # No complete frame window.
+
+    def test_pipeline_wait_parts_interleave_and_can_drop_independently(self):
+        a, b = "a1" * 16, "b2" * 16
+        head = "INFO gpu: a draw or dispatch waited for its pipeline in play"
+        log = (
+            f"INFO gpu: pipeline wait identity pso={a} frame=20 nth=1\n"
+            f"INFO gpu: pipeline wait identity pso={b} frame=20 nth=2\n"
+            f'{head} ms=300 made_by_this_thread=false compute=false lasting=false shaders="[mesh ff]" nth=2\n'
+            f"{head} ms=744 made_by_this_thread=true compute=false lasting=false shaders=[mesh 11] nth=1\n"
+            f"{head} (created in play) nth=1 quad=false base_pso=None created_in_play=6 "
+            "created_in_play_from_blob=2 created_in_play_compiled=4\n"
+            f"{head} (created in play) nth=2 quad=true base_pso={a}\n"
+            "INFO gpu: pipeline wait driver totals nth=2 compiled_driver_ms=90 blocked_ms_total=2012\n"
+            "INFO gpu: pipeline wait driver totals nth=1 compiled_driver_ms=79 from_blob_longest_ms=33.4\n"
+            f"INFO gpu: pipeline wait identity pso={a} frame=77 nth=16\n"
+            f"{head} ms=480 nth=32\n"
+        )
+        report = analyze(log)
+        self.assertEqual((report["pipeline_waits_in_play"], report["pipeline_wait_longest_ms"]), (3, 744))
+        second, first, sparse = report["pipeline_wait_records"]
+        self.assertEqual((first["pso"], first["frame"], first["quad"]), (a, 20, False))
+        self.assertEqual((second["pso"], second["base_pso"], second["shaders"]), (b, a, "[mesh ff]"))
+        self.assertEqual(first["totals"]["compiled_driver_ms"], 79)
+        self.assertEqual(first["totals"]["created_in_play_compiled"], 4)
+        self.assertEqual(second["totals"]["blocked_ms_total"], 2012)
+        self.assertNotIn("created_in_play_compiled", second["totals"])
+        self.assertNotIn("pso", sparse)
+        self.assertIn("sampled pipeline waits", render_text(report))
+
+    def test_waiter_driver_calls_are_separate_from_all_time_counters(self):
+        head = "INFO gpu: a draw or dispatch waited for its pipeline in play"
+        details = "INFO gpu: pipeline wait title creations"
+        log = (
+            f"{head} ms=600 made_by_this_thread=true nth=1\n"
+            f"{head} ms=300 made_by_this_thread=true nth=2\n"
+            f"{head} ms=480 made_by_this_thread=false nth=3\n"
+            f"{head} (created in play) nth=1 created_in_play_from_blob=700 created_in_play_compiled=64\n"
+            f"{details} nth=2 wait_from_blob=0 wait_compiled=1 wait_blob_driver_us=0 wait_compile_driver_us=210123\n"
+            f"{details} nth=1 wait_from_blob=1 wait_compiled=0 wait_blob_driver_us=599000 wait_compile_driver_us=0\n"
+            f"{details} nth=3 wait_from_blob=1 wait_compiled=0 wait_blob_driver_us=265000 wait_compile_driver_us=0\n"
+        )
+        report = analyze(log)
+        warm, cold, worker = report["pipeline_wait_records"]
+        self.assertEqual(warm["totals"]["created_in_play_compiled"], 64)
+        self.assertEqual(warm["title_creations"]["wait_compiled"], 0)
+        self.assertEqual(warm["title_creations"]["wait_blob_driver_us"], 599000)
+        self.assertEqual(cold["title_creations"]["wait_compile_driver_us"], 210123)
+        self.assertNotIn("title_creations", worker)
+        self.assertIn("successful driver calls by this waiter", render_text(report))
+
+    def test_accepted_cached_creation_follows_its_own_wait(self):
+        head = "INFO gpu: a draw or dispatch waited for its pipeline in play"
+        details = "INFO gpu: pipeline wait accepted blobs"
+        log = (
+            f"{details} nth=2 wait_blob_file=0 wait_blob_memory=1 wait_blob_lookup_us=11 "
+            "wait_blob_create_us=281900 wait_blob_other_scopes=0\n"
+            f"{head} ms=600 made_by_this_thread=true nth=1\n"
+            f"{head} ms=300 made_by_this_thread=true nth=2\n"
+            "INFO gpu: pipeline wait title creations nth=1 wait_from_blob=2 wait_blob_driver_us=548000\n"
+            f"{details} nth=1 wait_blob_file=1 wait_blob_memory=1 wait_blob_lookup_us=46000 "
+            "wait_blob_create_us=539000 wait_blob_other_scopes=8\n"
+        )
+        report = analyze(log)
+        first, second = report["pipeline_wait_records"]
+        self.assertEqual(first["accepted_blobs"]["wait_blob_other_scopes"], 8)
+        self.assertEqual(first["title_creations"]["wait_blob_driver_us"], 548000)
+        self.assertEqual(second["accepted_blobs"]["wait_blob_memory"], 1)
+        self.assertNotIn("title_creations", second)
+        self.assertIn("lookup 46000 us, creation callback 539000 us", render_text(report))
+
+    def test_accepted_blobs_require_complete_unambiguous_samples(self):
+        head = "INFO gpu: a draw or dispatch waited for its pipeline in play ms=600 nth=1"
+        detail = ("INFO gpu: pipeline wait accepted blobs nth=1 wait_blob_file=1 wait_blob_memory=0 "
+                  "wait_blob_lookup_us=84 wait_blob_create_us=45000 wait_blob_other_scopes=0\n")
+        calls = "INFO gpu: pipeline wait title creations nth=1 wait_from_blob=1 wait_blob_driver_us=45100\n"
+        waited = head + " made_by_this_thread=true\n"
+        for log in (
+            waited + detail.replace(" nth=1", ""),
+            waited + detail + detail,
+            waited + detail.partition(" wait_blob_create_us=")[0],
+            waited + detail.replace("file=1", "file=0"),
+            waited + calls.replace("blob=1", "blob=2") + detail,
+            waited + calls.replace("45100", "44999") + detail,
+            detail + "INFO larp build next\n" + waited,
+            head + " made_by_this_thread=false\n" + detail,
+        ):
+            with self.subTest(log=log):
+                record, = analyze(log)["pipeline_wait_records"]
+                self.assertNotIn("accepted_blobs", record)
+                self.assertNotIn("wait_blob_file", record)
+
+    def test_pipeline_waits_reject_untagged_duplicate_and_cross_run_details(self):
+        head = "INFO gpu: a draw or dispatch waited for its pipeline in play"
+        identity = "INFO gpu: pipeline wait identity pso=" + "d0" * 16 + " frame=30"
+        log = (
+            f"{identity}\n{head} ms=744 nth=1\n{head} ms=985 nth=2\n"
+            f"{head} (created in play) quad=false created_in_play=6\n"
+            f"{head} (created in play) quad=true created_in_play=6\n"
+            f"{identity} nth=3\n{identity} nth=3\n{head} ms=344 nth=3\n"
+            f"{identity} nth=4\n{head} ms=512 nth=4\n{head} ms=488 nth=4\n"
+            f"{identity} nth=5\nINFO larp build next\n{head} ms=480 nth=5\n"
+        )
+        records = analyze(log)["pipeline_wait_records"]
+        self.assertEqual(len(records), 6)
+        self.assertTrue(all("totals" not in row and "pso" not in row and "quad" not in row for row in records))
+        self.assertEqual(records[-1]["run"], 2)
+
+    def test_split_warmup_missing_compile_count_is_not_assumed_warm(self):
+        prefix = "2026-12-09T03:23:20Z INFO gpu: every queued one is made"
+        start = f"{prefix} loaded_with_blob=6000 shared_live=0 skipped_with_blob=1000\n"
+        makers = f"{prefix} (the makers) workers_making_s=1200 shader_cache_hits=1 shader_cache_misses=7\n"
+        data = analyze(start + makers)
+        self.assertIsNone(data["start"]["worker_ms_per_blob"])
+        self.assertIn("1 hits, 7 misses", render_text(data))
+        self.assertIsNone(analyze(start + "INFO larp build next\n" + makers)["start"])
 
     def test_split_start_counts_and_worker_timing(self):
         log = (

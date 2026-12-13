@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "localization.h"
 
 #include <windows.h>
 
@@ -296,7 +297,7 @@ std::optional<Path> pick_folder(void* owner, std::wstring_view title) {
   FILEOPENDIALOGOPTIONS options = 0;
   dialog->GetOptions(&options);
   dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-  const std::wstring text(title);
+  const std::wstring text = localization::text(title);
   dialog->SetTitle(text.c_str());
   if (SUCCEEDED(dialog->Show(static_cast<HWND>(owner)))) {
     IShellItem* item = nullptr;

@@ -312,7 +312,7 @@ path = \"${LARP_FFI_DIR}/src/lib.rs\""
     # The Agility SDK runtime the released Rust build runs on (apps/larp/agility.cpp):
     # the program exports D3D12SDKVersion and D3D12SDKPath, and d3d12.dll is loaded at
     # its first use, after `choose_agility` set the version in `main`.
-    target_sources(larp PRIVATE apps/larp/agility.cpp)
+    target_sources(larp PRIVATE apps/larp/agility.cpp apps/larp/agility_pe.cpp)
     target_link_options(larp PRIVATE /DELAYLOAD:d3d12.dll)
     target_link_libraries(larp PRIVATE delayimp)
   endif()
@@ -323,10 +323,15 @@ endif()
 # mimalloc and libopus (apps/larp/native_runtime.h), the Agility SDK as the Rust build has it (apps/larp/agility.cpp).
 if(LARP_CPP_GPU AND NOT LARP_RUST_GPU AND TARGET larp)
   include(${CMAKE_CURRENT_LIST_DIR}/NativeRuntime.cmake)
-  target_sources(larp PRIVATE apps/larp/layer_cpp.cpp apps/larp/native_runtime.cpp apps/larp/agility.cpp)
+  target_sources(larp PRIVATE apps/larp/layer_cpp.cpp apps/larp/native_runtime.cpp apps/larp/agility.cpp
+    apps/larp/agility_pe.cpp)
   # LARP_RUST_SRC_RELEASE: the C++ host writes the `larp build` line itself (gpu/host.cpp), as the released layer.
   target_compile_definitions(larp PRIVATE LARP_CPP_GPU LARP_GPU_LAYER LARP_RUST_SRC_RELEASE)
   target_link_libraries(larp PRIVATE larp_mimalloc opus)
+  if(TARGET larp_unit)
+    target_sources(larp_unit PRIVATE tests/unit/apps/native_opus_test.cpp apps/larp/native_runtime.cpp)
+    target_link_libraries(larp_unit PRIVATE larp_mimalloc opus)
+  endif()
   target_link_options(larp PRIVATE /DELAYLOAD:d3d12.dll)
   target_link_libraries(larp PRIVATE delayimp)
 endif()

@@ -97,7 +97,7 @@ function(case name flavor script_flags launcher_flags exit_code options)
   endif()
 endfunction()
 
-set(shipped_nv "; shipped\r\nframe_rate = 60\r\nstream_budget = default\r\npreload_threads = high\r\ngraphics_mode = default\r\npipeline_misses = worker\r\n")
+set(shipped_nv "; shipped\r\nframe_rate = 60\r\nstream_budget = default\r\npreload_threads = high\r\ngraphics_mode = default\r\npipeline_misses = wait\r\n")
 set(shipped_amd "frame_rate = 60\r\nstream_budget = default\r\nfsr_fg_version = default\r\nheap_first_lane = default\r\ncoherent_views = default\r\nno_live_quads = default\r\ncores = default\r\npreload_threads = auto\r\ngraphics_mode = default\r\n")
 
 case(nv-series-x          nv  ""                "--series-x;--input;auto;--no-intro" 0 "${shipped_nv}")
@@ -118,6 +118,7 @@ case(nv-warns-unknown     nv  ""                "--series-x;--input;auto;--no-in
 case(nv-refuses-value     nv  ""                "--series-x;--input;auto;--no-intro" REFUSED "frame_rate = 120\r\n")
 case(nv-warns-amd-key     nv  ""                "--series-x;--input;auto;--no-intro" 0 "cores = ccd\r\n")
 case(amd-warns-nv-key     amd ""                "--series-x;--input;auto;--no-intro" 0 "pipeline_misses = wait\r\n")
+case(nv-pipeline-misses-worker nv ""            "--series-x;--input;auto;--no-intro" 0 "pipeline_misses = worker\r\n")
 case(nv-pipeline-misses-wait nv "-SeriesS"      "--series-s;--input;auto;--no-intro" 0 "pipeline_misses = wait\r\ngraphics_mode = low\r\n")
 case(nv-refuses-misses-value nv ""              "--series-x;--input;auto;--no-intro" REFUSED "pipeline_misses = skip\r\n")
 # bin\package.txt against BUILD.txt's build (neo-t3 here): the same build starts, another one is refused.

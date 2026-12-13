@@ -31,7 +31,7 @@ inline constexpr std::string_view kPatchPastCode = "an export patch past the cod
 
 // ir::build of `native`'s code as the hardware runs it, with the loads of a
 // spilled user-data table rewritten (user_data).
-[[nodiscard]] std::expected<ir::Program, ShaderError> build(const NativeProgram& native);
+[[nodiscard]] std::expected<ir::Program, ShaderError> build(const NativeProgram& native, bool pair_reused = false);
 
 // Whether `native` reads its root parameters from a spilled user-data table:
 // a compute program whose layout has entries past its user SGPRs, the first

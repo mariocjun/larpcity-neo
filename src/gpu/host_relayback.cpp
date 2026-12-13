@@ -35,6 +35,8 @@ RelayBackCalls filled(const RelayBackCalls& calls) {
   fill(r.signal, real.signal);
   fill(r.set_event_on_completion, real.set_event_on_completion);
   fill(r.wait_card, real.wait_card);
+  fill(r.wait_readback, real.wait_readback);
+  fill(r.completed, real.completed);
   fill(r.read_back_buffer, real.read_back_buffer);
   fill(r.copy_texture_region, real.copy_texture_region);
   fill(r.map, real.map);
@@ -64,6 +66,8 @@ struct Own {
   Held<ID3D12Fence> fence;
   void* event = nullptr;
   u64 sent = 0;
+  Held<ID3D12Resource> source;
+  Held<ID3D12Resource> destination;
 };
 struct OwnSlot {
   std::mutex mu;
@@ -88,6 +92,20 @@ std::optional<u64> last_sent(std::span<const CardPlan* const> plans) {
 const RelayBackCalls& relay_back_calls() noexcept { return table(); }
 
 void set_relay_back_calls(const RelayBackCalls& calls) noexcept { table() = filled(calls); }
+
+std::expected<void, WinError> RelayBackCalls::check_fetch_wait(u32 status, ID3D12Fence* fence, u64 target) const {
+  if (status != WAIT_OBJECT_0)
+    return std::unexpected(
+        WinError{static_cast<i32>(E_FAIL), std::format("fetch wait failed with status {:#x}", status)});
+  const u64 reached = completed(fence);
+  if (reached == ~u64{0})
+    return std::unexpected(
+        WinError{static_cast<i32>(DXGI_ERROR_DEVICE_REMOVED), "fetch fence reported device removal"});
+  if (reached < target)
+    return std::unexpected(
+        WinError{static_cast<i32>(E_UNEXPECTED), std::format("fetch fence reached {} of {}", reached, target)});
+  return {};
+}
 
 std::optional<RelayFetchList> make_relay_fetch(Host& host) {
   std::optional<Prelude> list = relay_calls().own_pair(host);
@@ -121,12 +139,29 @@ std::optional<std::vector<u8>> read_now(
     Held<ID3D12Fence> held(*fence);
     auto event = b.create_event();
     if (!event) return std::nullopt;
-    slot.own = Own{std::move(*list), std::move(held), *event, 0};
+    slot.own = Own{std::move(*list), std::move(held), *event, 0, {}, {}};
   }
   Own& o = *slot.own;
-  ID3D12Resource* const made = b.read_back_buffer(host, hostmem::Pool::ReadBack, total);
-  if (made == nullptr) return std::nullopt;
-  const Held<ID3D12Resource> buffer(made);
+  Held<ID3D12Resource> buffer;
+  enum class State { Ready, Pending, Removed };
+  const auto take_completed = [&]() {
+    if (!o.destination.get()) return State::Ready;
+    const u64 completed = b.completed(o.fence.get());
+    if (completed == ~u64{0}) {
+      k.fail("host GPU device removed during a mip level readback");
+      return State::Removed;
+    }
+    if (completed < o.sent) return State::Pending;
+    o.source.reset();
+    buffer = std::move(o.destination);
+    return State::Ready;
+  };
+  // Never reset the allocator or submit another signal over an uncertain copy.
+  // If its signal never reached the queue, at most one pair stays pinned.
+  if (take_completed() != State::Ready) return std::nullopt;
+  buffer.reset();
+  buffer = Held<ID3D12Resource>(b.read_back_buffer(host, hostmem::Pool::ReadBack, total));
+  if (!buffer.get()) return std::nullopt;
   o.sent += 1;
   ID3D12CommandAllocator* const allocator = o.list.first.get();
   ID3D12GraphicsCommandList* const list = o.list.second.get();
@@ -142,13 +177,24 @@ std::optional<std::vector<u8>> read_now(
     if (!cast) return std::unexpected(cast.error());
     const Held<ID3D12CommandList> sent_list(*cast);
     void* const graphics = host.queues[queues::kGraphics];
+    // The caller owns the texture only until read_now returns. Install both
+    // holds before Execute, including if a later call fails or unwinds.
+    b.add_ref(texture);
+    o.source = Held<ID3D12Resource>(texture);
+    o.destination = std::move(buffer);
     k.execute(graphics, sent_list.get());
     if (auto r = b.signal(graphics, fence, sent); !r) return r;
     k.card_sent(host, queues::kGraphics);
-    if (auto r = b.set_event_on_completion(fence, sent, event); !r) return r;
-    b.wait_card(event, "a mip level read back");
-    return {};
+    // Mip reads are optional. A timeout skips this read without recycling the list.
+    return b.wait_readback(fence, sent, event, 2'000);
   }();
+  const State state = take_completed();
+  if (state == State::Removed) return std::nullopt;
+  if (state == State::Pending) {
+    k.warn(std::format("mips: readbacks paused until graphics fence {} completes ({})", sent,
+                       ran ? std::string("event woke early") : error_text(ran.error())));
+    return std::nullopt;
+  }
   if (!ran) {
     k.warn(std::format("mips: a level could not be read back from the card error={}", error_text(ran.error())));
     return std::nullopt;
@@ -293,7 +339,8 @@ void relay_card_back(Host& host, std::span<const CardPlan* const> plans, std::op
     order_lock.unlock();
     k.card_sent(host, queues::kGraphics);
     if (auto r = b.set_event_on_completion(fence, sent, event); !r) return std::unexpected(r.error());
-    b.wait_card(event, "the relay's fetch");
+    const u32 status = b.wait_card(event, "the relay's fetch");
+    if (auto r = b.check_fetch_wait(status, fence, sent); !r) return std::unexpected(r.error());
     return after;
   }();
   if (!ran) {

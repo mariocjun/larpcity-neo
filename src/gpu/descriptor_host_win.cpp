@@ -630,12 +630,25 @@ std::optional<MadeView> buffer_srv_on(const Shadow& shadow, u64 address, D3D12_S
   return MadeView{std::move(on_grid), shift, kNullKindBufSrv};
 }
 
-std::optional<MadeView> buffer_srv(u64 address, u64 len, const D3D12_SHADER_RESOURCE_VIEW_DESC& desc, usize at) {
-  const Shadow shadow = shadow_for_view(address, len);
+// Capture the copy used by this descriptor with the original title byte
+// range, before raw alignment or element bias changes the host fields.
+// As in buffer_copy_watched, leave out-of-extent lookups to the draw.
+void capture_buffer(BufferCopy& owner, Shadow&& shadow, u64 base, u64 len, u64 first, u32 count, u64 element) {
+  const auto read = view_bytes(base, first, count, element);
+  if (!read || read->second == 0 || read->first < base || read->first - base >= std::max<u64>(len, 1)) return;
+  owner = BufferCopy{std::move(shadow), read->first, read->second, {base, len}};
+}
+
+std::optional<MadeView> buffer_srv(u64 address, u64 len, const D3D12_SHADER_RESOURCE_VIEW_DESC& desc, usize at,
+                                   BufferCopy* owner) {
+  Shadow shadow = shadow_for_view(address, len);
   if (shadow == nullptr) return std::nullopt;
   auto made = buffer_srv_on(shadow, address, desc, at);
   if (!made) return std::nullopt;
   if (!made->kept) made->kept = Kept(shadow_buffer(shadow));
+  if (owner)
+    capture_buffer(*owner, std::move(shadow), address, len, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+                   element_size(desc));
   return made;
 }
 
@@ -644,8 +657,10 @@ std::optional<MadeView> buffer_srv(u64 address, u64 len, const D3D12_SHADER_RESO
 // shaders (upload memory).
 // shortcut: what shaders write stays in the host copy; title memory (and so
 // the CPU, and copies run on the CPU) does not see it.
-std::optional<MadeView> buffer_uav(u64 address, u64 len, D3D12_UNORDERED_ACCESS_VIEW_DESC desc, usize at) {
-  const Shadow shadow = shadow_for_view(address, len);
+std::optional<MadeView> buffer_uav(u64 address, u64 len, const D3D12_UNORDERED_ACCESS_VIEW_DESC& title, usize at,
+                                   BufferCopy* owner) {
+  D3D12_UNORDERED_ACCESS_VIEW_DESC desc = title;
+  Shadow shadow = shadow_for_view(address, len);
   if (shadow == nullptr) return std::nullopt;
   const auto [width, flags] = shadow_host_shape(shadow);
   if ((flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
@@ -711,6 +726,8 @@ std::optional<MadeView> buffer_uav(u64 address, u64 len, D3D12_UNORDERED_ACCESS_
   ID3D12Resource* const on = shadow_buffer(shadow);
   // A live buffer and a slot of our heap.
   dev->CreateUnorderedAccessView(on, nullptr, &desc, cpu_handle(at));
+  if (owner)
+    capture_buffer(*owner, std::move(shadow), address, len, title.Buffer.FirstElement, title.Buffer.NumElements, element);
   return MadeView{Kept(on), shift, uav_kind(desc)};
 }
 
@@ -1219,14 +1236,16 @@ bool in_texture(ID3D12Resource* texture, const std::array<u32, 10>& words, usize
   }
   if (!ok) {
     static std::atomic<u32> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 64)
-      LARP_LOG_RATE(Warn, 64, 0xFFFF, "gpu",
-                    "texture view: of a mip or slice its host texture does not have, left null",
-                    log_arg("unordered", unordered), log_arg("dimension", dimension), log_arg("w4", words[4]),
-                    log_arg("w5", words[5]), log_arg("w6", words[6]), log_arg("w7", words[7]),
-                    log_arg("width", d.Width), log_arg("height", d.Height),
+    const u32 sample = logged.fetch_add(1, std::memory_order_relaxed);
+    if (sample < 64) {
+      LARP_LOG_RATE(Warn, 64, 0xFFFF, "gpu", "texture view: of a mip or slice its host texture does not have, left null",
+                    log_arg("sample", sample), log_arg("unordered", unordered), log_arg("w4", words[4]),
+                    log_arg("w5", words[5]), log_arg("w6", words[6]), log_arg("w7", words[7]));
+      LARP_LOG_RATE(Warn, 64, 0xFFFF, "gpu", "texture view: rejected view and host layout", log_arg("sample", sample),
+                    log_arg("dimension", dimension), log_arg("size", std::format("{}x{}", d.Width, d.Height)),
                     log_arg("depth_or_array", d.DepthOrArraySize), log_arg("mips", d.MipLevels),
                     log_arg("format", static_cast<u32>(d.Format)));
+    }
   }
   return ok;
 }
@@ -1254,7 +1273,8 @@ std::expected<std::pair<u64, u32>, NotFed> fed_bytes(const std::array<u32, 14>& 
 
 // ---- Making a view ----
 
-std::optional<MadeView> make(const View& v, usize at) {
+std::optional<MadeView> make(const View& v, usize at, BufferCopy* owner) {
+  if (owner) *owner = {};
   ID3D12Device* const dev = device();
   if (dev == nullptr) return std::nullopt;
   const HostHooks& h = hooks();
@@ -1285,7 +1305,8 @@ std::optional<MadeView> make(const View& v, usize at) {
       return MadeView{Kept(texture), 0, desc ? srv_kind(desc->ViewDimension) : kNullKindOther};
     }
     const auto bytes = resource::buffer_bytes(named);
-    if (bytes && s->desc) return buffer_srv(reinterpret_cast<u64>(bytes->first), bytes->second, srv_desc(*s->desc), at);
+    if (bytes && s->desc)
+      return buffer_srv(reinterpret_cast<u64>(bytes->first), bytes->second, srv_desc(*s->desc), at, owner);
     return std::nullopt;
   }
   if (const auto* const u = std::get_if<Unordered>(&v)) {
@@ -1294,7 +1315,7 @@ std::optional<MadeView> make(const View& v, usize at) {
     if (texture == nullptr) {
       const auto bytes = resource::buffer_bytes(named);
       if (bytes && u->desc)
-        return buffer_uav(reinterpret_cast<u64>(bytes->first), bytes->second, uav_desc(*u->desc), at);
+        return buffer_uav(reinterpret_cast<u64>(bytes->first), bytes->second, uav_desc(*u->desc), at, owner);
       return std::nullopt;
     }
     // The first such views of depth textures are logged as the title
@@ -1306,8 +1327,9 @@ std::optional<MadeView> make(const View& v, usize at) {
         const std::array<u32, 10> w = u->desc.value_or(std::array<u32, 10>{});
         LARP_LOG_RATE(Debug, 255, 0xFFFF, "gpu", "unordered texture view: of a depth texture",
                       log_arg("resource", u->resource), log_arg("described", u->desc.has_value()),
-                      log_arg("format", w[0]), log_arg("dimension", w[1]), log_arg("w2", w[2]), log_arg("w3", w[3]),
-                      log_arg("w4", w[4]));
+                      log_arg("format", w[0]), log_arg("dimension", w[1]));
+        LARP_LOG_RATE(Debug, 255, 0xFFFF, "gpu", "unordered texture view: depth view words",
+                      log_arg("resource", u->resource), log_arg("w2", w[2]), log_arg("w3", w[3]), log_arg("w4", w[4]));
       }
     }
     std::optional<D3D12_UNORDERED_ACCESS_VIEW_DESC> desc;
@@ -1357,7 +1379,7 @@ std::optional<MadeView> make(const View& v, usize at) {
     if (!event) return std::nullopt;
     return MadeView{std::move(event->first), 0, srv_kind(found.words[1])};
   }
-  if (const auto shown = placed_texture_with(v, true)) return make(*shown, at);
+  if (const auto shown = placed_texture_with(v, true)) return make(*shown, at, owner);
   if (p.resource[0] != kBuffer) {
     // shortcut: unordered access to a texture the title placed itself is
     // not mirrored; give it a resource as shader views of such textures get
@@ -1371,8 +1393,8 @@ std::optional<MadeView> make(const View& v, usize at) {
   const auto extent = buffer_extent(v);
   if (!extent) return std::nullopt;
   const std::array<u32, 10> words = first_ten(p.desc);
-  return p.unordered ? buffer_uav(extent->first, extent->second, uav_desc(words), at)
-                     : buffer_srv(extent->first, extent->second, srv_desc(words), at);
+  return p.unordered ? buffer_uav(extent->first, extent->second, uav_desc(words), at, owner)
+                     : buffer_srv(extent->first, extent->second, srv_desc(words), at, owner);
 }
 
 std::optional<View> placed_texture(const View& v) { return placed_texture_with(v, false); }

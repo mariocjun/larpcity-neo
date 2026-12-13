@@ -253,8 +253,10 @@ std::optional<Files> load(Store& store, const Path& dir) {
   g_entries.store(map.size(), std::memory_order_relaxed);
   g_data_end.store(data_end, std::memory_order_relaxed);
   LARP_LOG(Info, "dstorage", "dstorage store: read", log_arg("dir", dir.string()), log_arg("entries", map.size()),
-           log_arg("mb", data_end >> 20), log_arg("cap_gb", store.cap >> 30), log_arg("bad_records", bad),
-           log_arg("torn_index_bytes", *index_len - index_end), log_arg("unindexed_data_bytes", *data_len - data_end));
+           log_arg("mb", data_end >> 20), log_arg("cap_gb", store.cap >> 30));
+  LARP_LOG(Info, "dstorage", "dstorage store: scan results", log_arg("entries", map.size()),
+           log_arg("bad_records", bad), log_arg("torn_index_bytes", *index_len - index_end),
+           log_arg("unindexed_data_bytes", *data_len - data_end));
   {
     std::unique_lock lock(store.index_mu);
     store.index = std::move(map);
@@ -775,8 +777,10 @@ void Wanted::checked(const Request& request, std::span<const u8> stored,
     LARP_LOG(Warn, "dstorage", "dstorage store: a stored result differs from its decode", log_arg("mismatches", n),
              log_arg("path", file_->path), log_arg("offset", request.offset),
              log_arg("source_size", request.source_size), log_arg("destination_size", request.destination_size),
-             log_arg("options", request.options), log_arg("stored", stored.size()),
-             log_arg("decoded", decoded ? static_cast<i64>(decoded->size()) : -1), log_arg("first_difference", first));
+             log_arg("options", request.options));
+    LARP_LOG(Warn, "dstorage", "dstorage store: decoded byte comparison", log_arg("mismatches", n),
+             log_arg("stored", stored.size()), log_arg("decoded", decoded ? static_cast<i64>(decoded->size()) : -1),
+             log_arg("first_difference", first));
   }
 }
 
@@ -790,12 +794,14 @@ void report() {
   LARP_LOG(Debug, "dstorage", "dstorage store", log_arg("state", std::string_view(state)),
            log_arg("served", take(g_hits)), log_arg("served_bytes", take(g_hit_bytes)),
            log_arg("not_found", take(g_misses)), log_arg("bad_entries", take(g_bad)),
-           log_arg("memory_source", take(g_memory)), log_arg("not_read_yet", take(g_unready)),
-           log_arg("file_not_known", take(g_unknown_file)), log_arg("stored", take(g_stored)),
+           log_arg("memory_source", take(g_memory)));
+  LARP_LOG(Debug, "dstorage", "dstorage store: writes", log_arg("stored", take(g_stored)),
            log_arg("stored_bytes", take(g_stored_bytes)), log_arg("already_stored", take(g_duplicates)),
-           log_arg("queue_full", take(g_dropped)), log_arg("over_cap", take(g_over_cap)),
-           log_arg("entries", g_entries.load()), log_arg("bytes", g_data_end.load()),
-           log_arg("checked", take(g_checked)), log_arg("different", take(g_different)));
+           log_arg("queue_full", take(g_dropped)), log_arg("over_cap", take(g_over_cap)));
+  LARP_LOG(Debug, "dstorage", "dstorage store: checks", log_arg("not_read_yet", take(g_unready)),
+           log_arg("file_not_known", take(g_unknown_file)), log_arg("entries", g_entries.load()),
+           log_arg("bytes", g_data_end.load()), log_arg("checked", take(g_checked)),
+           log_arg("different", take(g_different)));
 }
 
 }  // namespace larp::hle::dstorage::store

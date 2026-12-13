@@ -44,7 +44,23 @@ RelayBackCalls real_relay_back_calls() noexcept {
   r.set_event_on_completion = [](ID3D12Fence* fence, u64 value, void* event) {
     return checked(fence->SetEventOnCompletion(value, static_cast<HANDLE>(event)));
   };
-  r.wait_card = [](void* event, const char* what) { wait_card(event, what); };
+  r.wait_card = &wait_card;
+  r.wait_readback = [](ID3D12Fence* fence, u64 value, void* event, u32 timeout_ms) -> std::expected<void, WinError> {
+    // A previous timed-out wait may have left the event signalled. The caller
+    // has verified that previous copy's fence before reusing the event.
+    const HANDLE handle = static_cast<HANDLE>(event);
+    if (!ResetEvent(handle)) return std::unexpected(error_from_hresult(HRESULT_FROM_WIN32(GetLastError())));
+    if (auto armed = checked(fence->SetEventOnCompletion(value, handle)); !armed) return armed;
+    const MemoryCalls& m = memory_calls();
+    if (m.stall_doing) m.stall_doing(kDoingCardWait, 0);
+    const DWORD status = m.wait(event, timeout_ms);
+    const DWORD error = status == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    if (m.stall_done) m.stall_done();
+    if (status == WAIT_OBJECT_0) return {};
+    if (status == WAIT_TIMEOUT) return std::unexpected(error_from_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT)));
+    return std::unexpected(error_from_hresult(status == WAIT_FAILED ? HRESULT_FROM_WIN32(error) : E_UNEXPECTED));
+  };
+  r.completed = [](ID3D12Fence* fence) -> u64 { return fence->GetCompletedValue(); };
   r.read_back_buffer = [](Host& host, hostmem::Pool pool, u64 size) { return host.read_back_buffer(pool, size); };
   r.copy_texture_region = [](ID3D12GraphicsCommandList* list, ID3D12Resource* buffer,
                              const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, ID3D12Resource* texture, u32 sub) {

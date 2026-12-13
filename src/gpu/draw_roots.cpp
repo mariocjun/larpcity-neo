@@ -57,7 +57,7 @@ struct RootsReal {
   }
   static const descriptor::Heap* heap(usize h) { return &descriptor::heap_of(reinterpret_cast<object::This>(h)); }
   static const Host* host(const descriptor::Heap* h) { return descriptor::host_heap(*h); }
-  static usize heap_key(const descriptor::Heap* h) { return reinterpret_cast<usize>(h); }
+  static usize heap_key(const descriptor::Heap* h) { return descriptor::heap_key(*h); }
   static std::optional<u32> dynamic(const Host& h, u32 n) { return h.dynamic(n); }
   static u64 left(const ShadowRef& s, u64 address) { return s->left(address); }
   static u64 gpu(const ShadowRef& s, u64 address) { return s->gpu(address); }

@@ -9,11 +9,11 @@
 #include <format>
 #include <limits>
 #include <map>
-#include <set>
 
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
 #include "larp/gpu/layouts.h"
+#include "larp/gpu/skinstat.h"
 #include "larp/gpu/residency.h"
 
 namespace larp::gpu::resource {
@@ -390,7 +390,9 @@ This as_this(usize at) noexcept { return reinterpret_cast<This>(at); }
 // three before it is freed.
 struct Tables {
   std::mutex textures_mu;
-  std::set<usize> textures;
+  // Object address -> temporary readback holds. These references keep the
+  // object alive during setup but cannot own the CPU pointer afterwards.
+  std::map<usize, u32> textures;
   std::mutex targets_mu;
   std::map<u64, usize> targets_at;
   std::mutex addressed_mu;
@@ -850,7 +852,7 @@ Hresult hand_out_resource(const ResourceDesc& desc, const HeapProperties& heap, 
     Tables& t = tables();
     {
       std::lock_guard lock(t.textures_mu);
-      t.textures.insert(at);
+      t.textures.try_emplace(at, 0u);
     }
     if (!fills(desc)) {
       {
@@ -1392,9 +1394,11 @@ HostTexture::HostTexture(ID3D12Resource* t, u32 layout) : texture(t), layouts_{l
   g_host_textures[1].fetch_add(bytes_, std::memory_order_relaxed);
   shape_ = shape_of(t, desc);
   flags_ = static_cast<u32>(desc.Flags);
+  skin_candidate_ = skinstat::identify(desc, log_cap() >= Level::Debug);
 }
 
 HostTexture::~HostTexture() {
+  if (skin_candidate_) skinstat::forget(skin_candidate_);
   g_host_textures[0].fetch_sub(1, std::memory_order_relaxed);
   g_host_textures[1].fetch_sub(bytes_, std::memory_order_relaxed);
   if (!casts_.empty()) {
@@ -1620,15 +1624,17 @@ TextureHold::TextureHold(usize candidate) {
   std::lock_guard lock(t.textures_mu);
   // Release removes the texture under this lock before freeing its header.
   // An unknown title value must never be dereferenced, even to read a table.
-  if (!t.textures.contains(candidate)) return;
+  const auto entry = t.textures.find(candidate);
+  if (entry == t.textures.end()) return;
   const This self = as_this(candidate);
   if (!is_resource(self)) return;
-  // Never resurrect an object between its last Release and removal, or
-  // acquire one still waiting for its first reference in hand_out_resource.
+  // Require an owner beyond our own holds, including on concurrent requests.
+  // This also excludes objects before handout and after their final Release.
   auto& refs = const_cast<object::Object*>(self)->refs;
   u32 n = refs.load(std::memory_order_acquire);
-  while (n != 0 && n != std::numeric_limits<u32>::max()) {
+  while (n > entry->second && n != std::numeric_limits<u32>::max()) {
     if (refs.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      ++entry->second;
       self_ = self;
       return;
     }
@@ -1638,7 +1644,19 @@ TextureHold::TextureHold(usize candidate) {
 TextureHold::~TextureHold() { (void)release(); }
 
 bool TextureHold::release() {
-  return self_ != nullptr && resource_release(std::exchange(self_, nullptr)) != 0;
+  const This self = std::exchange(self_, nullptr);
+  if (self == nullptr) return false;
+  Tables& t = tables();
+  std::unique_lock lock(t.textures_mu);
+  // Keep both counts in step with every other hold. On final release the
+  // zero reference count already prevents acquisition, and the destructor
+  // needs this mutex to remove the entry before running release hooks.
+  const u32 others = --t.textures.at(reinterpret_cast<usize>(self));
+  const u32 left = object::release_held<Resource>(self, [&lock] {
+    lock.unlock();
+    return 0;
+  });
+  return left > others;
 }
 
 Creation creation(This self) {
@@ -1948,6 +1966,10 @@ Words placed_desc_from(const Words& desc, u32 first, u32 mips) noexcept {
   ResourceDesc d = from_words(desc);
   d.width = std::max<u64>(d.width >> std::min<u32>(first, 63), 1);
   d.height = std::max<u32>(d.height >> std::min<u32>(first, 31), 1);
+  if (d.dimension == kTexture3d) {
+    const u32 depth = u32{d.depth_or_array_size} >> std::min<u32>(first, 31);
+    d.depth_or_array_size = static_cast<u16>(std::max<u32>(depth, 1));
+  }
   d.mip_levels = static_cast<u16>(std::clamp<u32>(mips > first ? mips - first : 0, 1, 0xffff));
   Words out{};
   std::memcpy(out.data(), &d, sizeof d);

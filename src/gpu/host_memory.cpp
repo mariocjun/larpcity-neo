@@ -200,12 +200,13 @@ void write_mapped(u8* dst, const u8* src, usize len) {
   });
 }
 
-void wait_card(void* event, const char* what) {
+u32 wait_card(void* event, const char* what) {
   (void)what;
   const MemoryCalls& c = calls();
   if (c.stall_doing != nullptr) c.stall_doing(kDoingCardWait, 0);
-  c.wait(event, kInfinite);
+  const u32 status = c.wait(event, kInfinite);
   if (c.stall_done != nullptr) c.stall_done();
+  return status;
 }
 
 void fill_memory_hooks() {

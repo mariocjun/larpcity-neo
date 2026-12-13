@@ -81,10 +81,12 @@ void opus_free(void* decoder) noexcept {
 }
 
 bool opus_reset(void* decoder) noexcept {
-  return opus_decoder_ctl(static_cast<OpusDecoder*>(decoder), OPUS_RESET_STATE) == OPUS_OK;
+  return decoder != nullptr && opus_decoder_ctl(static_cast<OpusDecoder*>(decoder), OPUS_RESET_STATE) == OPUS_OK;
 }
 
 i32 opus_decode(void* decoder, const u8* packet, std::size_t len, f32* pcm, std::size_t max_frames) noexcept {
+  // A null packet only means packet loss when its length is zero.
+  if (decoder == nullptr || pcm == nullptr || max_frames == 0 || (len != 0 && packet == nullptr)) return -1;
   if (len > static_cast<std::size_t>(INT_MAX) || max_frames > static_cast<std::size_t>(INT_MAX)) return -1;
   // An empty packet is libopus's packet loss (data null); opus-pure's decode of one is the same concealment.
   const int frames = opus_decode_float(static_cast<OpusDecoder*>(decoder), len == 0 ? nullptr : packet,

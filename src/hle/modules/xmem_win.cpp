@@ -950,10 +950,13 @@ void* XMemVirtualAlloc(void* base, usize size, u32 kind, u64 flags, u32 protect)
     at = virtual_alloc2(base, size, kind, protect, &parameter, 1);
   if (at == nullptr) {
     const u32 error = GetLastError();
-    LARP_LOG(Warn, "larp_hle::modules::xmem", "XMemVirtualAlloc: failed", log_arg("base", hex(reinterpret_cast<uptr>(base))),
-             log_arg("size", size), log_arg("size_mb", size / kMiB), log_arg("asked_kind", hex(asked_kind)),
-             log_arg("kind", hex(kind)), log_arg("flags", hex(flags)), log_arg("lowest", hex(lowest)),
-             log_arg("highest", hex(highest)), log_arg("error", last_error_text(error)));
+    LARP_LOG(Warn, "larp_hle::modules::xmem", "XMemVirtualAlloc: failed",
+             log_arg("base", hex(reinterpret_cast<uptr>(base))), log_arg("size", size),
+             log_arg("size_mb", size / kMiB), log_arg("kind", hex(kind)), log_arg("flags", hex(flags)),
+             log_arg("error", last_error_text(error)));
+    LARP_LOG(Warn, "larp_hle::modules::xmem", "XMemVirtualAlloc: requested address range", log_arg("size", size),
+             log_arg("asked_kind", hex(asked_kind)), log_arg("lowest", hex(lowest)), log_arg("highest", hex(highest)),
+             log_arg("code", error));
     if (base == nullptr && (flags & kAddress32Bit) != 0) log_low4g_map();
   } else if (base == nullptr) {
     LARP_LOG(Debug, "larp_hle::modules::xmem", "XMemVirtualAlloc: placed by the host", log_arg("size", size),

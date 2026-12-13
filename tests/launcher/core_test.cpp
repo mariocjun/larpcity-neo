@@ -153,7 +153,7 @@ TEST(launcher_options_are_read_as_the_script_reads_them) {
   CHECK(nv->at("stream_budget") == "default");
   CHECK(nv->at("preload_threads") == "high");  // not in the cut text: the shipped value
   CHECK(nv->at("graphics_mode") == "default");
-  CHECK(nv->at("pipeline_misses") == "worker");  // not in the cut text: the shipped value
+  CHECK(nv->at("pipeline_misses") == "wait");  // not in the cut text: the shipped value
   CHECK(nv->size() == 5);
   // Any case, any blanks, a comment after the value.
   const Result<Options> loose =
@@ -197,7 +197,7 @@ TEST(launcher_options_warn_of_a_line_the_script_leaves_out) {
 }
 
 TEST(launcher_pipeline_misses_switch) {
-  CHECK(options_of(Flavor::Nvidia, "").at("pipeline_misses") == "worker");
+  CHECK(options_of(Flavor::Nvidia, "").at("pipeline_misses") == "wait");
   CHECK(options_of(Flavor::Nvidia, "Pipeline_Misses = WAIT ; mine\n").at("pipeline_misses") == "wait");
   const auto error = [](std::string_view text) {
     const Result<Options> read = read_options(Ini::parse(text), Flavor::Nvidia);
@@ -257,7 +257,6 @@ TEST(launcher_environment_is_launch_ps1s_for_each_console_and_input) {
   const Env base = {{L"LARP_CACHE_DIR", L"C:\\Neo\\cache"},     {L"LARP_DATA_DIR", L"C:\\Neo\\data"},
                     {L"LARP_DLSS_PATH", L"C:\\Neo\\bin\\dlss"}, {L"LARP_DS_TRIGGERS", L"1"},
                     {L"LARP_FRAME_RATE", L"60"},                {L"LARP_FSR_PATH", L"C:\\Neo\\bin\\fsr"},
-                    {L"LARP_ASYNC_PIPELINES", L"1"},
                     {L"LARP_PRELOAD_THREADS", L"high"},         {L"LARP_PROMPTS", L"auto"},
                     {L"LARP_TRAINER", L"1"}};
   const Options shipped = options_of(Flavor::Nvidia, "");
@@ -278,14 +277,15 @@ TEST(launcher_environment_is_launch_ps1s_for_each_console_and_input) {
     CHECK(env_of(console, Input::KeyboardMouse, Flavor::Nvidia, shipped) == keys);
   }
   // pipeline_misses = wait: the variable is not set.
-  Env wait = base;
-  wait.erase(L"LARP_ASYNC_PIPELINES");
   CHECK(env_of(Console::SeriesX, Input::Auto, Flavor::Nvidia, options_of(Flavor::Nvidia, "pipeline_misses = wait\n")) ==
-        wait);
+        base);
+  Env worker = base;
+  worker[L"LARP_ASYNC_PIPELINES"] = L"1";
+  CHECK(env_of(Console::SeriesX, Input::Auto, Flavor::Nvidia, options_of(Flavor::Nvidia, "pipeline_misses = worker\n")) ==
+        worker);
   // The AMD package: no LARP_PRELOAD_THREADS with its shipped `auto`, and no pipeline_misses.
   Env amd = base;
   amd.erase(L"LARP_PRELOAD_THREADS");
-  amd.erase(L"LARP_ASYNC_PIPELINES");
   CHECK(env_of(Console::SeriesX, Input::Auto, Flavor::Amd, options_of(Flavor::Amd, "")) == amd);
   amd[L"LARP_FRAME_RATE"] = L"240";
   amd[L"LARP_FSR_FG_VERSION"] = L"3.1";
@@ -310,6 +310,8 @@ TEST(launcher_native_amd_uses_cpp_options_and_bounded_preload) {
   auto env = env_of(Console::SeriesX, Input::Auto, gpu, base);
   const auto workers = env.at(L"LARP_PRELOAD_THREADS");
   CHECK(workers.size() == 1 && workers[0] >= L'1' && workers[0] <= L'8');
+  CHECK(!env.contains(L"LARP_ASYNC_PIPELINES"));
+  env = env_of(Console::SeriesX, Input::Auto, gpu, options_of(gpu, "pipeline_misses=worker\n"));
   CHECK(env.at(L"LARP_ASYNC_PIPELINES") == L"1");
   env = env_of(Console::SeriesX, Input::Auto, gpu, options_of(gpu, "preload_threads=high\npipeline_misses=wait\n"));
   CHECK(env.at(L"LARP_PRELOAD_THREADS") == L"high" && !env.contains(L"LARP_ASYNC_PIPELINES"));

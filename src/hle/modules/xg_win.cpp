@@ -207,8 +207,10 @@ Hresult result(const Result<void>& r) noexcept {
 void copy_failed(const char* what, const Computer& c, u32 subresource, const Result<void>& r) {
   const u32 variant = r.error().site;
   LARP_LOG(Warn, "larp_hle::modules::xg", "texture computer: copy failed", log_arg("which", what),
-           log_arg("error", variant), log_arg("width", c.desc.width), log_arg("height", c.desc.height),
-           log_arg("format", c.desc.format), log_arg("layout", c.desc.layout), LARP_KV(subresource));
+           log_arg("error", variant), LARP_KV(subresource), log_arg("width", c.desc.width),
+           log_arg("height", c.desc.height), log_arg("format", c.desc.format));
+  LARP_LOG(Warn, "larp_hle::modules::xg", "texture computer: failed copy layout", log_arg("which", what),
+           log_arg("error", variant), LARP_KV(subresource), log_arg("layout", c.desc.layout));
 }
 
 // `(tiled base, plane, subresource, linear, row pitch, depth pitch)`.
@@ -353,8 +355,10 @@ Hresult XGCreateTextureComputer(const ResourceDesc* desc, Computer** out) {
     LARP_LOG(Warn, "larp_hle::modules::xg", "texture computer: no layout for the description",
              log_arg("dimension", desc->dimension), log_arg("width", desc->width), log_arg("height", desc->height),
              log_arg("depth_or_array", desc->depth_or_array), log_arg("mips", desc->mips),
-             log_arg("format", desc->format), log_arg("samples", desc->samples), log_arg("layout", desc->layout),
-             log_arg("flags", desc->flags));
+             log_arg("format", desc->format));
+    LARP_LOG(Warn, "larp_hle::modules::xg", "texture computer: rejected layout properties",
+             log_arg("dimension", desc->dimension), log_arg("format", desc->format),
+             log_arg("samples", desc->samples), log_arg("layout", desc->layout), log_arg("flags", desc->flags));
     return kInvalidArg;
   }
   LARP_LOG(Trace, "larp_hle::modules::xg", "texture computer: made", log_arg("width", desc->width),

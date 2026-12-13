@@ -13,7 +13,7 @@ DONE = {"primitive", "sampler", "frame", "console", "object", "dxgi", "root", "d
         "resource", "heaps", "queue", "list", "pipeline", "descriptor", "shader_cache", "residency",
         "perf_flags", "hdr", "hud_layout", "output_mode", "tdr", "nvapi", "dof", "submitzones", "ownedslab",
         "barriers", "hudless", "texevents", "mips", "regions", "bufobj", "hostmem", "cardmem", "texheap", "mfg", "framewaits",
-        "planes", "overlay", "reflex", "ffx", "finals", "streamed", "pager", "allocators", "poolheap", "staging", "heapfeed", "copystat", "tablefill"}
+        "planes", "overlay", "reflex", "ffx", "finals", "streamed", "pager", "allocators", "poolheap", "staging", "heapfeed", "copystat", "tablefill", "skinstat"}
 # Ported in part: query's heap half; pix's types, with its module behind PixHooks; shadow's helpers with no host.
 PART = {"query", "pix", "shadow"}
 

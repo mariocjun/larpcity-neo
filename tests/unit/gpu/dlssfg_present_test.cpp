@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <expected>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -213,6 +214,8 @@ TEST(dlssfg_present_ngx_tracks_the_dispatch_camera_and_restarts_after_camera_los
   struct Snapshot {
     u32 reset = 2;
     u32 motion = 0;
+    u32 depth_width = 0;
+    u32 vectors_width = 0;
     f32 x = 0;
     fg::F4 to_previous{};
     fg::F4 to_current{};
@@ -226,6 +229,8 @@ TEST(dlssfg_present_ngx_tracks_the_dispatch_camera_and_restarts_after_camera_los
   void (*set_u32)(Params*, const char*, u32) = [](Params*, const char* key, u32 v) {
     if (std::strcmp(key, "DLSSG.Reset") == 0) pending.reset = v;
     if (std::strcmp(key, "DLSSG.CameraMotionIncluded") == 0) pending.motion = v;
+    if (std::strcmp(key, "DLSSG.DepthSubrectWidth") == 0) pending.depth_width = v;
+    if (std::strcmp(key, "DLSSG.MVecsSubrectWidth") == 0) pending.vectors_width = v;
   };
   void (*set_f32)(Params*, const char*, f32) = [](Params*, const char* key, f32 v) {
     if (std::strcmp(key, "DLSSG.CameraPosX") == 0) pending.x = v;
@@ -261,9 +266,11 @@ TEST(dlssfg_present_ngx_tracks_the_dispatch_camera_and_restarts_after_camera_los
   c.ngx = []() -> const gpu::dlss::Ngx* { return &core; };
   c.effective_max_generated = [](u32 raw) { return raw; };
   c.host_resource = [](gpu::object::This r) { return ptr<ID3D12Resource>(reinterpret_cast<usize>(r)); };
+  static u32 vector_extent;
+  vector_extent = 32;
   c.desc = [](ID3D12Resource* r, D3D12_RESOURCE_DESC* out) {
     *out = D3D12_RESOURCE_DESC{};
-    out->Width = out->Height = 32;
+    out->Width = out->Height = r == ptr<ID3D12Resource>(61) ? vector_extent : 32u;
     out->Format = r == ptr<ID3D12Resource>(60) ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
   };
   fg::set_dlssfg_calls(c);
@@ -316,6 +323,51 @@ TEST(dlssfg_present_ngx_tracks_the_dispatch_camera_and_restarts_after_camera_los
   check_frame(23.0f, 0, -2.0f);
   const auto& s = fg::detail::presenting_state();
   CK(s.no_camera.load() == 1 && s.resets.load() == 2 && g_generated == 4);
+
+  // A valid camera alone cannot make a 64x64 motion rectangle fit a 32x32 copy.
+  const u64 missing = s.no_inputs.load();
+  d.vectors_at_output = true;
+  CK(!frame(26.0f) && evaluations == 0 && s.no_inputs.load() == missing + 1);
+  vector_extent = 64;
+  check_frame(28.0f, 1, 0.0f);
+  CK(evaluated.depth_width == 32 && evaluated.vectors_width == 64);
+  check_frame(29.0f, 0, 1.0f);
+
+  // Check the depth against its own smaller copy. Keep the valid feature
+  // available across skipped frames and never interpolate across the gap.
+  d.render[1] = 33;
+  CK(!frame(30.0f) && evaluations == 0);
+  d.render[1] = 32;
+  d.upscale[0] = 0;
+  CK(!frame(31.0f) && evaluations == 0);
+  d.upscale[0] = 64;
+  d.jitter[1] = std::numeric_limits<f32>::infinity();
+  CK(!frame(32.0f) && evaluations == 0);
+  d.jitter[1] = 0.0f;
+  d.vectors_scale[0] = std::numeric_limits<f32>::quiet_NaN();
+  CK(!frame(33.0f) && evaluations == 0);
+  d.vectors_scale[0] = 0.0f;
+  check_frame(35.0f, 1, 0.0f);
+  CK(s.no_inputs.load() == missing + 5 && s.no_camera.load() == 1);
+  CK(s.resets.load() == 4 && g_generated == 7 && s.failed[fg::index(fg::Generator::Dlss)].load() == 0);
+
+  // A finite viewport cannot describe an infinite dispatch angle or depth plane.
+  // A camera gap restarts interpolation without creating a new NGX feature.
+  const u64 made = fg::features_made(fg::Generator::Dlss);
+  const f32 inf = std::numeric_limits<f32>::infinity();
+  d.fov = inf;
+  CK(!frame(36.0f) && evaluations == 0);
+  d.fov = std::numbers::pi_v<f32> / 2.0f;
+  d.planes[0] = inf;
+  CK(!frame(37.0f) && evaluations == 0);
+  d.planes[0] = 2.0f;
+  d.planes[1] = -inf;
+  CK(!frame(38.0f) && evaluations == 0);
+  d.planes[1] = 1.0f;
+  CK(s.no_camera.load() == 4 && s.no_inputs.load() == missing + 5);
+  check_frame(40.0f, 1, 0.0f);
+  check_frame(41.0f, 0, 1.0f);
+  CK(s.resets.load() == 5 && g_generated == 9 && fg::features_made(fg::Generator::Dlss) == made);
   fg::detail::reset_features_for_tests();
 }
 

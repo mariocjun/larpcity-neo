@@ -129,14 +129,14 @@ LandCalls real_land_calls() noexcept {
     Host* h = host();
     return static_cast<ID3D12Fence*>(h->fences[queue])->GetCompletedValue();
   };
-  r.wait_fence = [](usize queue, u64 target, void* event) {
+  r.wait_fence = [](usize queue, u64 target, void* event) -> std::optional<u32> {
     Host* h = host();
-    if (FAILED(static_cast<ID3D12Fence*>(h->fences[queue])->SetEventOnCompletion(target, event))) return false;
-    wait_card(event, "the relay");
-    return true;
+    if (FAILED(static_cast<ID3D12Fence*>(h->fences[queue])->SetEventOnCompletion(target, event))) return std::nullopt;
+    return wait_card(event, "the relay");
   };
   r.sleep_ms = [](u64 ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
-  r.relay_land = [](std::vector<Late> items, std::optional<RelayFetchList>&) {
+  r.relay_land = [](std::vector<Late> items, std::optional<RelayFetchList>&, bool fence_removed) {
+    if (fence_removed) host::fail("host GPU device removed at the relay fence");
     // Host::relay_land is gpu-host-16b's; nothing starts the relay before host-21's install.
     static std::once_flag said;
     std::call_once(said, [] {
@@ -263,6 +263,7 @@ void relay_step(void* event, std::optional<RelayFetchList>& fetch) {
   std::vector<Late> items;
   std::pair<usize, u64> target{queues::kGraphics, 0};
   bool land = false;
+  bool fence_removed = false;
   {
     std::unique_lock lock(line_mutex());
     for (;;) {
@@ -282,7 +283,10 @@ void relay_step(void* event, std::optional<RelayFetchList>& fetch) {
         }
       }
       const std::array<u64, 2> completed{c().completed(0), c().completed(1)};
-      const usize n = landable(fences, completed);
+      // UINT64_MAX means removal even if the other queue still reads as pending. Keep
+      // every flight for the removal report and never use that value as a completed prefix.
+      fence_removed = completed[0] == ~u64{0} || completed[1] == ~u64{0};
+      const usize n = fence_removed ? line.line.size() : landable(fences, completed);
       if (n == 0) {
         // The first thing is a flight the card has not run.
         if (fences[0].has_value()) target = *fences[0];
@@ -301,11 +305,19 @@ void relay_step(void* event, std::optional<RelayFetchList>& fetch) {
     }
   }
   if (land) {
-    c().relay_land(std::move(items), fetch);
+    c().relay_land(std::move(items), fetch, fence_removed);
     return;
   }
   const auto waiting = std::chrono::steady_clock::now();
-  if (!c().wait_fence(target.first, target.second, event)) c().sleep_ms(1);
+  // A wake only prompts another poll. Do not rearm a failed wait in a tight loop.
+  const auto status = c().wait_fence(target.first, target.second, event);
+  if (!status) {
+    c().sleep_ms(1);
+  } else if (*status != WAIT_OBJECT_0) {
+    c().fail(std::format("relay wait for queue {} fence {} failed with status {:#x}", target.first, target.second,
+                         *status));
+    return;
+  }
   card_counters().relay_stats[2].fetch_add(us_since(waiting), kRelaxed);
 }
 

@@ -136,6 +136,7 @@ struct Running {
   std::string_view what;
   std::string name;
   u64 since;
+  u64 serial;
 };
 
 struct State {
@@ -153,6 +154,7 @@ struct State {
   CountsState counts;
   std::mutex calls_mu;
   std::vector<Running> calls;
+  u64 calls_started = 0;
   // Blobs the host refused at creation, by result code.
   std::mutex refused_mu;
   std::map<i32, u64> refused;
@@ -178,7 +180,7 @@ thread_local std::string t_label;
 thread_local std::pair<bool, bool> t_warming{false, false};
 thread_local bool t_cached_only = false;
 // This thread is making a pipeline a title thread waited for (in_play).
-thread_local bool t_in_play = false;
+thread_local WaitCreations* t_in_play = nullptr;
 // The name of the pipeline `pipeline` was last asked for on this thread
 // (take_last_name).
 thread_local std::optional<std::string> t_last_name;
@@ -191,18 +193,27 @@ void trail(const std::string& what) {
 struct Call {
   u32 thread;
   u64 since;
-  Call(std::string_view what, std::string_view entry) : thread(thread::current_id()), since(now_us()) {
+  u64 serial;
+  u64* overlaps;
+  Call(std::string_view what, std::string_view entry, u64* others = nullptr)
+      : thread(thread::current_id()), since(now_us()), overlaps(others) {
     std::string text(entry);
     text += ' ';
     text += t_label;
     State& s = state();
     std::lock_guard lock(s.calls_mu);
-    s.calls.push_back(Running{thread, what, std::move(text), since});
+    serial = ++s.calls_started;
+    if (overlaps) *overlaps = s.calls.size();
+    s.calls.push_back(Running{thread, what, std::move(text), since, serial});
   }
   ~Call() {
     State& s = state();
     std::lock_guard lock(s.calls_mu);
-    std::erase_if(s.calls, [&](const Running& c) { return c.thread == thread && c.since == since; });
+    // Include calls that started and ended entirely inside this one.
+    // Overlap of registered scopes cannot establish driver serialization.
+    if (overlaps) *overlaps += s.calls_started - serial;
+    // Nested calls on one thread can share a microsecond timestamp.
+    std::erase_if(s.calls, [&](const Running& c) { return c.serial == serial; });
   }
 };
 
@@ -288,7 +299,7 @@ Path path_of(const Path& folder, std::string_view entry) {
 // What `read` found for a pipeline: the host's blob; no entry; or an entry
 // that is short, of another tag or whose hash does not match.
 struct Found {
-  enum Kind : u8 { Has, Absent, Damaged } kind = Absent;
+  enum Kind : u8 { Memory, File, Absent, Damaged } kind = Absent;
   Blob blob;
 };
 
@@ -630,7 +641,7 @@ Found read(const detail::Store& store, std::string_view entry) {
   {
     std::lock_guard lock(store.pending->mu);
     if (const auto it = store.pending->map.find(std::string(entry)); it != store.pending->map.end())
-      return {Found::Has, it->second};
+      return {Found::Memory, it->second};
   }
   if (!store.entries) return {Found::Absent, nullptr};
   LARP_ZONE("pipeline blob: read");
@@ -666,7 +677,7 @@ Found read(const detail::Store& store, std::string_view entry) {
       whole = length == rest.size() && std::memcmp(bytes->data() + 16, blake3_256(rest).data(), 16) == 0;
     }
     if (whole) {
-      found.kind = Found::Has;
+      found.kind = Found::File;
       found.blob = std::make_shared<const std::vector<u8>>(bytes->begin() + kHeader, bytes->end());
     } else {
       found.kind = Found::Damaged;
@@ -704,6 +715,14 @@ void note_in_play(bool from_blob, Clock::duration driver) {
   if (!t_in_play) return;
   CountsState& c = state().counts;
   (from_blob ? c.in_play_from_blob : c.in_play_compiled).add(driver);
+  const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(driver).count());
+  if (from_blob) {
+    ++t_in_play->loaded;
+    t_in_play->loaded_us += us;
+  } else {
+    ++t_in_play->compiled;
+    t_in_play->compiled_us += us;
+  }
 }
 
 // Whether compiled pipelines are kept on disk and loaded from there
@@ -936,20 +955,35 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
     return kAbort;
   }
   switch (on_file.kind) {
-    case Found::Has: {
+    case Found::Memory:
+    case Found::File: {
       const auto created = Clock::now();
+      WaitCreations* const title = t_in_play;
+      Clock::duration callback{};
+      u64 overlaps = 0;
       Hresult hr;
       {
-        const Call call("load", entry);
+        const Call call("load", entry, title ? &overlaps : nullptr);
         LARP_ZONE("pipeline: load");
         const crash::PipelineScope scope(kind_name == "compute" ? "compute cached" :
                                          kind_name == "mesh" ? "mesh cached" : "graphics cached", t_label);
+        const auto started = title ? Clock::now() : Clock::time_point{};
         hr = create(on_file.blob.get(), out);
+        if (title) callback = Clock::now() - started;
       }
       if (hr >= 0 && *out != nullptr) {
         const auto driver = Clock::now() - created;
         c.with_blob[kind].add(driver);
         note_in_play(true, driver);
+        if (title) {
+          const auto micros = [](Clock::duration d) {
+            return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+          };
+          if (on_file.kind == Found::File) ++title->file_loads;
+          title->lookup_us += micros(created - began);
+          title->callback_us += micros(callback);
+          title->other_scopes += overlaps;
+        }
         c.blob_bytes[kind].fetch_add(on_file.blob->size(), std::memory_order_relaxed);
         g_loaded.fetch_add(1, std::memory_order_relaxed);
         if (pipeline_hooks().host_trail != nullptr) {
@@ -1068,14 +1102,9 @@ void save_created() {
 }
 
 void save_soon() {
-  static std::atomic<u64> last{0}, last_written{0};
-  const u64 now = now_ms();
-  if (now < last.load(std::memory_order_relaxed) + 20'000) return;
-  const u64 written = state().counts.written.load(std::memory_order_relaxed);
-  if (!created::waiting() && last_written.load(std::memory_order_relaxed) == written) return;
-  last.store(now, std::memory_order_relaxed);
-  last_written.store(written, std::memory_order_relaxed);
-  (void)send(Job{});
+  static detail::SaveInterval interval;
+  interval.request(now_ms(), state().counts.written.load(std::memory_order_relaxed),
+                   [] { return created::waiting(); }, [] { return send(Job{}); });
 }
 
 void end() {
@@ -1142,7 +1171,7 @@ CachedOnly::~CachedOnly() {
 
 void set_warming(bool warming_now, bool passed) { t_warming = {warming_now, passed}; }
 std::pair<bool, bool> warming() { return t_warming; }
-bool set_in_play(bool now) noexcept { return std::exchange(t_in_play, now); }
+WaitCreations* set_in_play(WaitCreations* now) noexcept { return std::exchange(t_in_play, now); }
 
 std::optional<Path> entries() { return entries_dir(); }
 

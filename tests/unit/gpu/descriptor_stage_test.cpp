@@ -7,6 +7,8 @@
 #include <array>
 #include <cstdio>
 #include <memory>
+#include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,7 @@ void check_retired_views(const dh::Shifts* shifts, const u32* card) {
   rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
   rd.SampleDesc.Count = 1;
   rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   RQ(SUCCEEDED(g_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                  __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_buffer))));
   const dh::Kept owner = dh::Kept::adopt(g_buffer);
@@ -80,14 +83,17 @@ void check_retired_views(const dh::Shifts* shifts, const u32* card) {
   st::set_stage_hooks(hooks);
 
   // The record of a structured view of a buffer the title placed at `address`, as a slot of the title's holds it.
-  const auto record_at = [](u32 address) {
+  const auto record_at = [](u32 address, bool unordered = false, u32 first = 0) {
     ds::Placed placed;
     placed.resource[0] = 1;
     placed.resource[4] = 0x1000;
     placed.desc[1] = 1;
-    placed.desc[2] = 0x1688;
-    placed.desc[6] = 4;
-    placed.desc[7] = 16;
+    placed.unordered = unordered;
+    if (!unordered) placed.desc[2] = 0x1688;
+    const usize start = unordered ? 2 : 4;
+    placed.desc[start] = first;
+    placed.desc[start + 2] = 4;
+    placed.desc[start + 3] = 16;
     placed.desc[10] = address;
     alignas(32) std::array<u32, 8> slot{};
     ds::write_mip_view(reinterpret_cast<u64>(slot.data()), placed);
@@ -126,6 +132,83 @@ void check_retired_views(const dh::Shifts* shifts, const u32* card) {
     CK(g_retired == count + 1 && st::detail::slots_now().back == back + 1);
     dh::write_shift(shifts, fresh, 0);
   }
+
+  // A short-lived worker can take a whole block for one view. Its spare
+  // slots must return even if a live list still protects that view.
+  const auto outstanding = [] {
+    const auto s = st::detail::slots_now();
+    return s.taken - s.back;
+  };
+  st::detail::sweep_again();
+  st::sweep();
+  const auto baseline = outstanding();
+  for (u32 i = 0; i < 4; ++i) {
+    const ds::Record record = record_at(0x5100'8000 + i * 0x1000);
+    st::Live live;
+    live.begin();
+    std::optional<u32> slot;
+    std::thread worker([&] {
+      const auto got = st::take(record, live);
+      if (got.kind == st::Got::Kind::Staged && got.taken) slot = got.taken->index();
+    });
+    worker.join();
+    RQ(slot.has_value());
+    dh::write_shift(shifts, *slot, 12);
+    const auto before = g_retired;
+    st::detail::sweep_again();
+    st::sweep();
+    CK(outstanding() == baseline + 1 && card[*slot] == 12 && g_retired == before);
+    live.end();
+    CK(outstanding() == baseline && card[*slot] == 0 && g_retired == before + 1);
+    st::detail::sweep_again();
+    st::sweep();
+    CK(outstanding() == baseline);
+  }
+
+  // Replace the address mapping after the descriptor has selected its copy.
+  // The first bind still names that copy. A later bind must see the new one.
+  static dh::Shadow current;
+  static const void* bound = nullptr;
+  static u64 replace_at = 0;
+  auto changing = host_hooks;
+  changing.shadow_found = changing.shadow_find = [](u64, u64) { return current; };
+  changing.shadow_buffer = [](const void* shadow) {
+    bound = shadow;
+    return g_buffer;
+  };
+  changing.shadow_host_shape = [](const void*, u64* width, u32* flags) {
+    *width = 4096;
+    *flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (const u64 at = std::exchange(replace_at, 0)) {
+      current = std::make_shared<int>(2);
+      st::changed(at, at + 4096);
+    }
+  };
+  dh::set_host_hooks(changing);
+  for (const u32 address : {0x5000'3000u, 0x5100'3000u}) {
+    for (const bool unordered : {false, true}) {
+      const ds::Record record = record_at(address, unordered, 1);
+      current = std::make_shared<int>(1);
+      const std::weak_ptr<const void> original = current;
+      replace_at = address;
+      st::Live live;
+      live.begin();
+      const auto first = st::take(record, live);
+      RQ(first.taken && first.taken->answer());
+      const auto old = first.taken->answer();
+      CK(replace_at == 0 && !original.expired() && old->resolved->copy == original.lock());
+      CK(old->resolved->copy.get() == bound && old->resolved->at == address + 16 && old->resolved->len == 64);
+      CK(!st::find(record, live));
+      const auto next = st::take(record, live);
+      RQ(next.taken && next.taken->answer());
+      CK(next.taken->index() != first.taken->index());
+      CK(next.taken->answer()->resolved->copy == current && current.get() == bound && current != old->resolved->copy);
+      live.end();
+    }
+  }
+  bound = nullptr;
+  current.reset();
+  dh::set_host_hooks(host_hooks);
 }
 
 }  // namespace

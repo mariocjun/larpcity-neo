@@ -79,6 +79,7 @@ struct Item {
   bool primary = false;  // Button
   bool big = false;      // Button: the page's one large button
   Tone tone = Tone::Plain;
+  bool localize = true;  // false for upstream release notes and raw tool output
   // Set by Canvas::layout.
   Rect box;                 // everything of the item
   Rect control;             // what is clicked and gets the focus ring

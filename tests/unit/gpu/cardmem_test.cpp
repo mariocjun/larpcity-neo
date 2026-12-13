@@ -120,6 +120,38 @@ TEST(gpu_cardmem_growth_and_placement_never_wrap_the_budget) {
   }
 }
 
+TEST(gpu_cardmem_streamed_growth_and_copies_share_the_same_headroom) {
+  constexpr u64 budget = 8 * kGib;
+  constexpr u64 limit = budget / 10 * 8;
+  constexpr u64 block = 64 * kMib;
+  constexpr u64 copy = 16 * kMib;
+  const cm::Figures f{budget, budget, limit - block - copy};
+  const auto grown = cm::detail::with_heap_growth(f, kGib, kGib + block);
+  CHECK(cm::detail::may_place_by(grown, 0, copy));
+  CHECK(!cm::detail::may_place_by(grown, 0, copy + 1));
+  CHECK(!cm::detail::may_place_by(grown, copy, 1));
+  CHECK(cm::detail::with_heap_growth(f, kGib, kGib - block).used == f.used);
+  CHECK(cm::detail::with_heap_growth(f, kGib, kGib + block, grown.used).used == grown.used);
+  CHECK(cm::detail::with_heap_growth(f, kGib, kGib + block, limit).used == limit);
+  CHECK(cm::detail::with_heap_growth(f, 0, ~u64{0}).used == ~u64{0});
+
+  const auto before = cm::cardmem_hooks();
+  const auto video = g_video;
+  const bool given = g_video_given;
+  cm::ask(std::nullopt);
+  card(budget, f.used);
+  CHECK(cm::may_place(copy));
+  // If a slow run crosses the sample interval, the driver now sees the copy.
+  g_video[1] += copy;
+  const auto room = f.target() - f.used - copy;
+  CHECK(cm::may_grow(room));
+  CHECK(!cm::may_grow(room + 1));
+  cm::set_cardmem_hooks(before);
+  cm::detail::reset();
+  g_video = video;
+  g_video_given = given;
+}
+
 TEST(gpu_cardmem_every_pool_has_a_class) {
   CHECK(cm::class_of(Pool::Streamed) == cm::Class::TitleDemand);
   CHECK(cm::class_of(Pool::Geometry) == cm::Class::TitleDemand);

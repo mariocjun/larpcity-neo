@@ -61,16 +61,7 @@ std::optional<ForStreamline> streamline_frame(bool enabled) {
   }
   if (!taken) return std::nullopt;
   const Inputs inputs = std::move(*taken);
-  if (!enabled) return std::nullopt;
-  const std::array<std::array<u32, 2>, 2> sizes{inputs.render, inputs.vectors_size};
-  for (usize i = 0; i < 2; ++i) {
-    const std::array<u32, 2> size = sizes[i];
-    const TextureKey& made = inputs.copies->made_for[i];
-    if (size[0] == 0 || size[1] == 0 || u64{size[0]} > made.width || size[1] > made.height) return std::nullopt;
-  }
-  for (const f32 v : {inputs.jitter[0], inputs.jitter[1], inputs.vectors_scale[0], inputs.vectors_scale[1]}) {
-    if (!std::isfinite(v)) return std::nullopt;
-  }
+  if (!enabled || !inputs.valid_sampling_inputs()) return std::nullopt;
   std::optional<StreamlineProjection> projection =
       StreamlineProjection::make(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted);
   detail::PresentingState& st = detail::presenting_state();

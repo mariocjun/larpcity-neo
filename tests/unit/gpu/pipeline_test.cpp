@@ -1356,6 +1356,128 @@ TEST(gpu_pipeline_blobs_corrupt_or_refused_is_repaired_once) {
   drop_scratch();
 }
 
+TEST(gpu_pipeline_history_saves_share_one_interval_during_a_stalled_frame) {
+  bl::detail::SaveInterval interval;
+  std::atomic<int> saves{0};
+  const auto enqueue = [&] {
+    saves.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  };
+  const auto drawn = [] { return true; };
+  const auto clean = [] { return false; };
+  interval.request(19'999, 0, drawn, enqueue);
+  interval.request(20'000, 0, clean, enqueue);
+  CHECK(saves.load() == 0);
+  {
+    std::vector<std::jthread> waiters;
+    for (int i = 0; i < 8; ++i) {
+      waiters.emplace_back([&] { interval.request(20'000, 0, drawn, enqueue); });
+    }
+  }
+  CHECK(saves.load() == 1);
+  interval.request(19'900, 0, drawn, enqueue);  // Another thread sampled its clock earlier.
+  interval.request(39'999, 0, drawn, enqueue);
+  CHECK(saves.load() == 1);
+  interval.request(40'000, 0, drawn, enqueue);
+  interval.request(60'000, 1, clean, enqueue);  // New blobs, no new catalog keys.
+  interval.request(80'000, 1, clean, enqueue);
+  CHECK(saves.load() == 3);
+  interval.request(80'000, 2, clean, [] { return false; });
+  interval.request(80'001, 2, clean, enqueue);
+  CHECK(saves.load() == 3);
+  interval.request(100'000, 2, clean, enqueue);
+  CHECK(saves.load() == 4);
+}
+
+TEST(gpu_pipeline_wait_reports_file_backed_load_and_overlapping_creation) {
+  const auto store = disk_store(scratch("blobs-wait-file"), identity_a());
+  const auto entries = bl::detail::store_entries(*store);
+  REQUIRE(entries.has_value());
+  write_entry(*entries, kBlobA);
+  bl::WaitCreations title;
+  bool created = false;
+  int token = 0;
+  void* out = nullptr;
+  const auto hr = bl::in_play(
+      [&] {
+        return bl::detail::pipeline_in(
+            store.get(), kPso, "graphics",
+            [&](const std::vector<u8>* cached, void** pso) -> ob::Hresult {
+              if (!cached) return ob::kInvalidArg;
+              // This worker finishes before the cached call returns. Neither
+              // an entry nor an exit snapshot alone can see it.
+              std::jthread worker([&] {
+                int other = 0;
+                void* made = nullptr;
+                const auto result = bl::detail::pipeline_in(
+                    nullptr, kPso, "compute",
+                    [&](const std::vector<u8>*, void** target) {
+                      *target = &other;
+                      return ob::kOk;
+                    },
+                    {}, &made);
+                created = result == ob::kOk && made == &other;
+              });
+              worker.join();
+              *pso = &token;
+              return ob::kOk;
+            },
+            {}, &out);
+      },
+      &title);
+  CHECK(hr == ob::kOk && out == &token && created);
+  CHECK(title.loaded == 1 && title.file_loads == 1 && title.compiled == 0);
+  CHECK(title.other_scopes >= 1 && title.callback_us <= title.loaded_us);
+  drop_scratch();
+}
+
+TEST(gpu_pipeline_wait_creations_are_local_to_the_active_make) {
+  Driver driver;
+  const auto store = memory_store(scratch("blobs-title-wait"), kCap);
+  bl::WaitCreations cold, warm, fallback;
+  const auto before = bl::in_play_counts();
+  bl::in_play(
+      [&] {
+        bl::in_play([&] { driver.request(*store, kBlobA, false); }, &cold);
+        // A simultaneous worker creation cannot count towards either
+        // the enclosing title-thread wait or the in-play totals.
+        bool created = false;
+        std::jthread worker([&] {
+          int token = 0;
+          void* out = nullptr;
+          const auto hr = bl::detail::pipeline_in(
+              nullptr, kPso, "graphics",
+              [&](const std::vector<u8>*, void** pso) {
+                *pso = &token;
+                return ob::kOk;
+              },
+              {}, &out);
+          created = hr == ob::kOk && out == &token;
+        });
+        worker.join();
+        CHECK(created);
+        driver.request(*store, kBlobA, false);
+      },
+      &warm);
+  CHECK(driver.called({"compiled", "accepted " + std::string(kBlobA)}));
+  CHECK(cold.compiled == 1 && cold.loaded == 0 && cold.loaded_us == 0);
+  CHECK(warm.loaded == 1 && warm.compiled == 0 && warm.compiled_us == 0);
+  CHECK(warm.file_loads == 0 && warm.callback_us <= warm.loaded_us);
+
+  // A refused cached create is not a hit. Only its successful fallback
+  // contributes time. A fast fake driver can take zero microseconds.
+  bl::in_play([&] { driver.request(*store, kBlobB, false); }, &fallback);
+  CHECK(driver.called({"rejected " + std::string(kBlobA), "compiled"}));
+  CHECK(fallback.compiled == 1 && fallback.loaded == 0 && fallback.loaded_us == 0);
+  CHECK(fallback.file_loads == 0 && fallback.callback_us == 0 && fallback.lookup_us == 0 && fallback.other_scopes == 0);
+  const auto after = bl::in_play_counts();
+  CHECK(after.first.n == before.first.n + 1 && after.second.n == before.second.n + 2);
+  driver.request(*store, kBlobB, false);
+  CHECK(bl::in_play_counts() == after);
+  CHECK(bl::take_last_name() == std::optional<std::string>(kPso));
+  drop_scratch();
+}
+
 TEST(gpu_pipeline_ahead_requires_a_valid_blob_and_driver_acceptance) {
   const Path root = scratch("blobs-ahead");
   Driver driver;
@@ -1895,6 +2017,25 @@ TEST(gpu_pipeline_created_later_saves_preserve_other_writers_and_retry_contentio
 
 // ---- pipeline/make.rs ----
 
+TEST(gpu_pipeline_hold_waits_for_listing_and_a_quiet_queue) {
+  using namespace std::chrono_literals;
+  using pl::make::detail::HoldIdle;
+  const auto start = HoldIdle::Clock::time_point{};
+  HoldIdle idle;
+  // Empty while reading is not the end of warmup, even after a long pause.
+  CHECK(!idle.ready(false, 0, 5, start, 3s));
+  CHECK(!idle.ready(false, 0, 5, start + 4s, 3s));
+  CHECK(!idle.ready(true, 0, 5, start + 5s, 3s));
+  CHECK(!idle.ready(true, 1, 5, start + 8s, 3s));
+  CHECK(!idle.ready(true, 0, 6, start + 9s, 3s));
+  // The last small batch finished entirely between two empty samples.
+  CHECK(!idle.ready(true, 0, 7, start + 12s, 3s));
+  CHECK(!idle.ready(true, 0, 7, start + 14999ms, 3s));
+  CHECK(idle.ready(true, 0, 7, start + 15s, 3s));
+  CHECK(!idle.ready(true, 1, 7, start + 16s, 0ms));
+  CHECK(idle.ready(true, 0, 8, start + 17s, 0ms));
+}
+
 TEST(gpu_pipeline_make_policies) {
   using namespace pl::make;
   using namespace std::chrono_literals;
@@ -2024,6 +2165,59 @@ TEST(gpu_pipeline_without_workers_hands_off_warmup_to_the_first_draw) {
   queued->queue_state.store(kRequested);
   CHECK(!queued->claim_inline());
   CHECK(queued->queue_state.load() == kRequested);
+}
+
+TEST(gpu_pipeline_world_load_spends_a_slot_only_on_new_residency) {
+  using namespace pl::make;
+  namespace d = pl::make::detail;
+  std::atomic<u64> marked{0};
+  static std::atomic<bool> low{false};
+  low.store(false);
+  static std::atomic<u64> samples{0};
+  samples.store(0);
+  const auto mark = [&](const std::shared_ptr<Pending>& p) {
+    return d::mark_world_load(*p, marked, low, [] { samples.fetch_add(1); });
+  };
+  const auto resident = pending("pixel", "already resident");
+  REQUIRE(resident->made.set(std::make_unique<pl::HostPipeline>()));
+  const auto failed = pending("pixel", "terminal failure");
+  REQUIRE(failed->made.set(nullptr));
+  const auto asked = pending("pixel", "first ask already wins");
+  asked->asked.store(2);
+  const auto ranked = pending("pixel", "ranked neighbor");
+  ranked->select_warmup(WarmHint::Neighbor);
+  CHECK(!mark(resident) && !mark(failed) && !mark(asked) && !mark(ranked));
+  CHECK(ranked->warm_hint.load() == WarmHint::Neighbor && marked.load() == 0 && samples.load() == 0);
+
+  const auto p = pending("pixel", "deferred then created twice");
+  REQUIRE(p->release_if_unasked(false, true));
+  CHECK(!d::mark_world_load(*p, marked, low, [] { low.store(true); }));
+  CHECK(!mark(p) && p->deferred.load() && marked.load() == 0);
+  low.store(false);
+  CHECK(mark(p) && !mark(p));
+  CHECK(!p->deferred.load() && p->warm_hint.load() == WarmHint::World);
+  CHECK(marked.load() == 1 && samples.load() == 1);
+  CHECK(!p->release_if_unasked(false));
+
+  marked.store(kWorldLoadMax - 1);
+  const auto a = pending("pixel", "last slot a"), b = pending("pixel", "last slot b");
+  a->select_warmup(WarmHint::Family);
+  b->select_warmup(WarmHint::Family);
+  std::barrier start(3);
+  {
+    std::jthread first([&] {
+      start.arrive_and_wait();
+      (void)mark(a);
+    });
+    std::jthread second([&] {
+      start.arrive_and_wait();
+      (void)mark(b);
+    });
+    start.arrive_and_wait();
+  }
+  CHECK(a->wants_residency() != b->wants_residency());
+  CHECK(marked.load() == kWorldLoadMax);
+  CHECK(!mark(pending("pixel", "over budget")) && samples.load() == 1);
 }
 
 TEST(gpu_pipeline_late_residency_survives_both_warmup_orders) {

@@ -22,6 +22,8 @@ void free(void* block, std::size_t size, std::size_t align) noexcept;
 [[nodiscard]] void* opus_new(u32 channels) noexcept;
 void opus_free(void* decoder) noexcept;
 [[nodiscard]] bool opus_reset(void* decoder) noexcept;
+// Pass an empty packet for concealment. Otherwise packet names len bytes.
+// pcm must have space for max_frames interleaved frames. Invalid inputs return -1.
 [[nodiscard]] i32 opus_decode(void* decoder, const u8* packet, std::size_t len, f32* pcm,
                               std::size_t max_frames) noexcept;
 

@@ -360,6 +360,55 @@ TEST(slfg_a_present_tags_the_inputs_and_switches_frame_generation) {
   sl::set_slfg_calls(before);
 }
 
+// Generation is switched on again only after a steady run of tagged presents: a tagged present or two between
+// untagged ones (a menu or a fade over the world) no longer switches it on and off again.
+TEST(slfg_generation_comes_back_on_only_after_a_run_of_tagged_presents) {
+  using sl::detail::OnSettle;
+  using sl::detail::settled_on;
+  OnSettle s;
+  // Never on without tagged inputs; the first switch of a run is at once.
+  CK(!settled_on(s, false, false));
+  CK(settled_on(s, true, false));
+  // On: it stays on while tagged, and goes off with the first untagged present.
+  CK(settled_on(s, true, true));
+  CK(!settled_on(s, false, true));
+  // The pair seen in play: 8 tagged presents, then untagged. It stays off throughout.
+  for (int i = 0; i < 8; ++i) CK(!settled_on(s, true, false));
+  CK(!settled_on(s, false, false));
+  // A steady run: off for 11, on at the 12th and after.
+  for (int i = 0; i < 11; ++i) CK(!settled_on(s, true, false));
+  CK(settled_on(s, true, false));
+  CK(settled_on(s, true, true));
+  // A run far longer than the count does not wrap.
+  OnSettle held;
+  held.been_on = true;
+  held.tagged_run = 0xFFFFFFFFu;
+  CK(settled_on(held, true, false));
+}
+
+// Through the present: off at an untagged present, and held off for the tagged ones that follow it.
+TEST(slfg_a_present_after_a_menu_does_not_switch_generation_straight_back_on) {
+  const sl::SlfgCalls before = sl::slfg_calls();
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(present_stand_ins());
+  live_streamline();
+  g_asked = 1;
+  g_most = 1;
+  g_refuse_above = 99;
+  sl::before_present(1, {1920, 1080});
+  CK(contains("switched on=true"));
+  g_seen.clear();
+  sl::before_present(0, {1920, 1080});
+  CK(contains("switched on=false"));
+  g_seen.clear();
+  for (u64 f = 2; f < 13; ++f) sl::before_present(f, {1920, 1080});
+  CK(!contains("switched on=true"));
+  sl::before_present(13, {1920, 1080});
+  CK(contains("switched on=true"));
+  sl::detail::reset_for_tests();
+  sl::set_slfg_calls(before);
+}
+
 // upstream/0110: the first tagged frame's line says whether the constants are of the title's camera.
 TEST(slfg_the_first_tagged_frame_says_whether_the_camera_is_the_titles) {
   const sl::SlfgCalls before = sl::slfg_calls();

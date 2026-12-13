@@ -369,6 +369,7 @@ struct Figures {
   // A block on a connection's worker, and from queued to started.
   Spent worker;
   Spent waited;
+  OverQuantum queue_to_end;
   // XDspSubmitCommand waited for the worker (a stream's blocks at the bound).
   std::atomic<u64> held{0};
   std::atomic<u64> said{0};
@@ -390,6 +391,7 @@ void say_figures() {
   const Spent::Taken worker = g_figures.worker.take();
   const Spent::Taken waited = g_figures.waited.take();
   const u64 held = g_figures.held.exchange(0, std::memory_order_relaxed);
+  const u64 queue_to_end_over = g_figures.queue_to_end.take();
   // Keep the periodic report off the file and stderr locks. One extra
   // byte lets the queue detect overflow instead of accepting a partial line.
   static LogSite site{"dsp", "", Level::Info, 0, 0};
@@ -398,9 +400,11 @@ void say_figures() {
       text, sizeof text,
       "audio DSP: {:.0f} s: {} blocks; on the caller's thread {:.2f} ms a second (longest call {:.0f} "
       "us); on the worker {:.2f} ms a second over {} blocks (longest {:.0f} us), queued {:.0f} us "
-      "before starting on average (longest {:.0f} us); a submit waited for the worker {} times",
+      "before starting on average (longest {:.0f} us); a submit waited for the worker {} times"
+      " | >256 frames at 48kHz caller={} queue={} worker={} queue_to_end={}",
       seconds, caller.count, caller.ms() / seconds, caller.longest_us(), worker.ms() / seconds,
-      worker.count, worker.longest_us(), waited.mean_us(), waited.longest_us(), held);
+      worker.count, worker.longest_us(), waited.mean_us(), waited.longest_us(), held,
+      caller.over, waited.over, worker.over, queue_to_end_over);
   log_queued_text(site, std::string_view(text, line.out));
 }
 
@@ -618,7 +622,9 @@ void work(Dsp* dsp) {
     stream.in_flight.fetch_sub(1, std::memory_order_acq_rel);
     async.progress.fetch_add(1, std::memory_order_acq_rel);
     thread::wake_all(async.progress);
-    g_figures.worker.add(thread::ticks() - start);
+    const u64 end = thread::ticks();
+    g_figures.worker.add(end - start);
+    g_figures.queue_to_end.add(end - job.at);
   };
   for (;;) {
     bool ran = false;
@@ -801,7 +807,8 @@ Hresult XDspSubmitCommand(Stream* stream, const Command* command, u32* ticket) {
   *static_cast<volatile u32*>(&status.submitted) = next;
   complete(status, next, kOk);
   if (ticket != nullptr) *ticket = next;
-  if (stream->dsp->async == nullptr) say_figures();
+  // An installed worker may have no jobs when all the streams run inline.
+  say_figures();
   return kOk;
 }
 
@@ -823,6 +830,10 @@ Figures take_figures() noexcept {
   f.worker_longest_us = worker.longest_us();
   f.wait_mean_us = waited.mean_us();
   f.wait_longest_us = waited.longest_us();
+  f.caller_over = caller.over;
+  f.wait_over = waited.over;
+  f.worker_over = worker.over;
+  f.queue_to_end_over = g_figures.queue_to_end.take();
   f.held = g_figures.held.exchange(0, std::memory_order_relaxed);
   return f;
 }

@@ -12,6 +12,7 @@
 #include "larp/gpu/heapfeed.h"
 #include "larp/gpu/pipeline.h"
 #include "larp/gpu/shadow_copy.h"
+#include "larp/gpu/skinstat.h"
 #include "larp/shader/emit/shader.h"
 
 namespace larp::gpu::draw {
@@ -95,7 +96,14 @@ struct Real {
   void uses(const HostList* list, usize resource, const std::shared_ptr<resource::HostTexture>& copy,
             u32 state) const {
     const auto hook = list::list_hooks().host_list_uses;
-    if (hook != nullptr) (void)hook(list, as_this(resource), copy, state);
+    if (hook == nullptr) return;
+    (void)hook(list, as_this(resource), copy, state);
+#ifdef _WIN32
+    if (const u32 id = copy->skin_candidate()) {
+      if (state == kShaderRead) skinstat::read(id);
+      if (state == kUnorderedAccess) skinstat::written(id);
+    }
+#endif
   }
   void holds_twin(const HostList* list, const std::shared_ptr<resource::Twin>& twin) const {
     const auto hook = draw_hooks().host_list_holds_twin;

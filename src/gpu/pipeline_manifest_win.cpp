@@ -156,7 +156,7 @@ void append_le(std::vector<u8>& out, T v) {
 // The settings a translation runs with, as the shader cache's identity takes
 // them in: the loop limit, the view heap's null slot and the end of the
 // title's slots there, whether the host runs waves of 32, the selected
-// adapter vendor, the clean-up passes, enabled Intel forms
+// adapter vendor and wave profile, the clean-up passes, enabled Intel forms
 // and every switch a translation reads, by name whatever their prefix; the
 // sources are in the executable's hash (the package version is not part of
 // the shader cache's identity since Neo patch upstream/0106). An input
@@ -173,6 +173,7 @@ std::array<u8, 32> translation_settings() {
   hash.pod(u8{translator.host_uses_wave32 != nullptr && translator.host_uses_wave32()});
   const auto vendor = shader::emit::host_vendor();
   hash.pod(static_cast<u8>(vendor));
+  shader::emit::hash_wave_profile(hash, vendor, shader::emit::host_max_wave());
   // Host defaults need a distinct manifest even with no explicit setting.
   // Per-program shader keys already include the effective discard rule.
   if (vendor == shader::emit::HostVendor::Intel && shader::emit::no_live_quads().all)

@@ -44,7 +44,12 @@ struct RelayBackCalls {
   // fence.SetEventOnCompletion(value, event).
   std::expected<void, WinError> (*set_event_on_completion)(ID3D12Fence* fence, u64 value, void* event) = nullptr;
   // host::wait_card (host_memory.h's).
-  void (*wait_card)(void* event, const char* what) = nullptr;
+  u32 (*wait_card)(void* event, const char* what) = nullptr;
+  // Mandatory fetches must prove completion before opening or merging a mapped range.
+  [[nodiscard]] std::expected<void, WinError> check_fetch_wait(u32 status, ID3D12Fence* fence, u64 target) const;
+  // The optional mip reader owns one auto-reset event. Arm it and wait for at most timeout_ms.
+  std::expected<void, WinError> (*wait_readback)(ID3D12Fence* fence, u64 value, void* event, u32 timeout_ms) = nullptr;
+  u64 (*completed)(ID3D12Fence* fence) = nullptr;
   // Host::read_back_buffer(pool, size) (the caller's reference; null: none).
   ID3D12Resource* (*read_back_buffer)(Host& host, hostmem::Pool pool, u64 size) = nullptr;
   // list.CopyTextureRegion(to: `buffer` at `footprint`, 0, 0, 0, from: subresource `sub` of `texture`, no box).
@@ -75,7 +80,8 @@ void set_relay_back_calls(const RelayBackCalls& calls) noexcept;
 // Host::read_now: subresources `parts` (subresource, footprint in the buffer) of `texture` (in a state a copy reads)
 // copied into a read-back buffer of `total` bytes on the graphics queue behind everything sent to it so far, with a
 // list, a fence and an event of read_now's own (one such read at a time), and waited for: the buffer's bytes. None:
-// nothing to copy with, or a call failed (said).
+// nothing to copy with, a failed call, or the previous read has no confirmed completion yet.
+// An uncertain submission keeps its source, destination and allocator until its private fence catches up.
 [[nodiscard]] std::optional<std::vector<u8>> read_now(
     Host& host, ID3D12Resource* texture, std::span<const std::pair<u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT>> parts,
     u64 total);

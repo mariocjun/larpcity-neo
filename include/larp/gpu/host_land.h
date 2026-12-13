@@ -81,14 +81,14 @@ struct LandCalls {
   void* (*create_event)() = nullptr;
   // The host fence of `queue`: GetCompletedValue.
   u64 (*completed)(usize queue) = nullptr;
-  // The host fence of `queue`: SetEventOnCompletion(target, event), then wait_card(event, "the relay"); false where
-  // SetEventOnCompletion failed (nothing waited).
-  bool (*wait_fence)(usize queue, u64 target, void* event) = nullptr;
+  // Return the wait_card status, or no status if SetEventOnCompletion failed before waiting.
+  std::optional<u32> (*wait_fence)(usize queue, u64 target, void* event) = nullptr;
   // std::thread::sleep.
   void (*sleep_ms)(u64 ms) = nullptr;
   // Host::relay_land: lands `items` taken from the front of the line (gpu-host-16b's; the real one until then says
   // so once and lets the items go).
-  void (*relay_land)(std::vector<Late> items, std::optional<RelayFetchList>& fetch) = nullptr;
+  // With fence_removed, every queued item is held for removal diagnostics only.
+  void (*relay_land)(std::vector<Late> items, std::optional<RelayFetchList>& fetch, bool fence_removed) = nullptr;
   // perf_flags::opt_copy_feeder; the feeder's wait between rounds (kFeedEveryUs on a high-resolution timer of the
   // thread's own); one round of it (feed_copies on host(), where there is one).
   bool (*copy_feeder)() = nullptr;

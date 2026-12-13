@@ -192,6 +192,23 @@ void line(f64 frames);
 void install();
 
 namespace detail {
+// Frame generation is switched on only once the upscaler's inputs come steadily. A menu, a map or a fade over the
+// world gives a tagged present or two between untagged ones; switching on for those and off again resets DLSS-G's
+// history and Streamline's pacer each time (81 switches in an hour of play, most of them such pairs, and a present
+// skipped beside one). Switching off stays immediate: generating from a present without depth and motion vectors
+// would change the picture.
+struct OnSettle {
+  // Tagged presents in a row, the one asked about included.
+  u32 tagged_run = 0;
+  // Generation was on at some present since this state was made.
+  bool been_on = false;
+};
+// Whether the present asked about may have generation on. `tagged`: its inputs were tagged. `on_now`: generation
+// is on as this present begins. Never true for a present that is not tagged.
+[[nodiscard]] bool settled_on(OnSettle& settle, bool tagged, bool on_now) noexcept;
+// The length of that run in presents; 0 puts the default back. 1 is the Rust's behaviour, on at the first tagged
+// present: refdiff's gpu-slfg-present sets it, so its trace stays comparable with the reference driver's.
+void set_settled_run(u32 presents) noexcept;
 // DLSS-G's error callback of a present.
 void present_error(const i32* error);
 // Rust's {:?} of an f32.

@@ -42,6 +42,9 @@ namespace {
 // driver keeps the places.
 struct Made {
   std::mutex mu;
+  // Set only after a full prime, before publishing Made. A later lookup can
+  // append words in title order even when the device assigned other places.
+  std::span<const Words> pinned{};
   std::vector<Words> samplers;
   std::vector<ID3D12RootSignature*> roots;
 };
@@ -183,6 +186,7 @@ void detail::prime_ordered(ID3D12Device* device) {
     LARP_LOG(Info, "gpu", "static samplers: made first, in a fixed order (NVIDIA)",
              log_arg("samplers", made->roots.size()));
     made->samplers.assign(kTitle.begin(), kTitle.end());
+    made->pinned = kTitle;
   }
   Made* none = nullptr;
   if (!g_made.compare_exchange_strong(none, made, std::memory_order_acq_rel)) {
@@ -211,12 +215,14 @@ std::vector<u8> places(ID3D12Device* device, std::span<const shader::emit::Stati
           made->roots.push_back(root);
         else
           LARP_LOG(Warn, "gpu", "static samplers: refused", log_arg("error", hresult_text(hr)));
-      });
+      },
+      made->pinned);
 }
 
 std::vector<u8> detail::places_in(std::vector<Words>& made, std::span<const Words> samplers,
                                   const std::function<RunNumber()>& run,
-                                  const std::function<void(const Words&)>& unlisted) {
+                                  const std::function<void(const Words&)>& unlisted,
+                                  std::span<const Words> pinned) {
   std::vector<Place> places;
   places.reserve(samplers.size());
   for (const Words& w : samplers) {
@@ -230,7 +236,7 @@ std::vector<u8> detail::places_in(std::vector<Words>& made, std::span<const Word
       place = made.size() - 1;
     }
     Place p{static_cast<u32>(place), std::nullopt};
-    if (place >= kTitle.size() || kTitle[place] != w) p.run = run();
+    if (place >= pinned.size() || pinned[place] != w) p.run = run();
     places.push_back(p);
   }
   return encode(places);
@@ -253,10 +259,7 @@ bool take_run_own() noexcept { return std::exchange(t_run_own, false); }
 std::string_view identity() {
   Made* const made = g_made.load(std::memory_order_acquire);
   if (made == nullptr) return "unordered";
-  std::lock_guard lock(made->mu);
-  const bool title = made->samplers.size() >= kTitle.size() &&
-                     std::equal(kTitle.begin(), kTitle.end(), made->samplers.begin());
-  return title ? "title places" : "this run's places";
+  return made->pinned.empty() ? "this run's places" : "title places";
 }
 
 Words detail::words(const shader::emit::StaticSampler& s) noexcept {

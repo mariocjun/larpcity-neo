@@ -536,8 +536,23 @@ TEST(gpu_resource_water_target_hold_checks_identity_and_lifetime) {
     CHECK(automatic && texture->refs.load() == 2);
   }
   CHECK(texture->refs.load() == 1);
-  rs::TextureHold during_setup(id);
-  CHECK(drop(texture) == 1);
+  // Both overlapping requests can publish a result while the title owns it.
+  {
+    rs::TextureHold first(id), second(id);
+    REQUIRE(first && second && texture->refs.load() == 3);
+    CHECK(first.release());
+    CHECK(!first.release());
+    CHECK(second.release());
+    CHECK(texture->refs.load() == 1 && forgotten == 0);
+  }
+  // After the last external release, neither request may publish a pointer
+  // and a third request may not borrow the remaining temporary references.
+  rs::TextureHold during_setup(id), overlapping(id);
+  REQUIRE(during_setup && overlapping);
+  CHECK(drop(texture) == 2);
+  CHECK(!rs::TextureHold(id));
+  CHECK(!overlapping.release());
+  CHECK(!rs::TextureHold(id));
   CHECK(forgotten == 0);
   CHECK(!during_setup.release());
   CHECK(forgotten == id);

@@ -272,7 +272,16 @@ std::array<u8, 32> switch_on_detail::build_digest() {
   static std::once_flag probed;
   std::call_once(probed, descriptor::host::probe_view_limit);
   const auto vendor = em::host_vendor();
-  const auto build = [vendor] {
+  const auto options = em::translation_options();
+  struct Target {
+    em::HostVendor vendor;
+    u32 wave, heap, title;
+    bool wave32, supports_f16;
+    bool operator==(const Target&) const = default;
+  };
+  const Target target{vendor, em::host_max_wave(), em::shader::view_heap_limit(), em::shader::view_title_limit(),
+                      em::host_uses_wave32(), options.supports_f16};
+  const auto build = [&] {
     if (em::table_cbv_limit() != 0) {
       LARP_LOG(Info, "gpu", "LARP_ROOT_CBV: table constant views as root CBVs", log_arg("limit", em::table_cbv_limit()));
     }
@@ -280,18 +289,23 @@ std::array<u8, 32> switch_on_detail::build_digest() {
     if (limit != em::kDefaultLoopLimit) {
       LARP_LOG(Info, "gpu", "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner", log_arg("limit", limit));
     }
-    Blake3 hash;
-    // (The Rust adds its shader_cache.rs, the entries' encoding, as one more source; here the encoding's changes
-    // go with shader_cache::kVersion, which is in every key.)
-    for (const shader::Source& source : shader::sources()) {
-      hash.pod(u64{source.text.size()});
-      hash.update(source.text.data(), source.text.size());
-    }
+    // Source text is independent of the adapter. Reuse the prefix if the
+    // device supplies its capabilities after the first cache query.
+    static const Blake3 sources = [] {
+      Blake3 prefix;
+      for (const shader::Source& source : shader::sources()) {
+        prefix.pod(u64{source.text.size()});
+        prefix.update(source.text.data(), source.text.size());
+      }
+      return prefix;
+    }();
+    Blake3 hash = sources;
     hash.pod(limit);
-    hash.pod(em::shader::view_heap_limit());
-    hash.pod(em::shader::view_title_limit());
-    hash.pod(static_cast<u8>(em::host_uses_wave32()));
+    hash.pod(target.heap);
+    hash.pod(target.title);
+    hash.pod(static_cast<u8>(target.wave32));
     hash.pod(static_cast<u8>(vendor));
+    em::hash_wave_profile(hash, vendor, target.wave);
     for (const std::string_view name : shader::kSwitches) {
       hash.update(name.data(), name.size());
       hash.update("=", 1);
@@ -299,7 +313,6 @@ std::array<u8, 32> switch_on_detail::build_digest() {
       if (const char* value = std::getenv(std::string(name).c_str())) hash.update(value, std::strlen(value));
       hash.pod(u8{0});
     }
-    const auto options = em::translation_options();
     if (options.sdk_layout) LARP_LOG(Info, "gpu", "shader containers use SDK layout");
     if (const auto& q = em::no_live_quads(); q.all || !q.named.empty())
       LARP_LOG(Info, "gpu", "LARP_NO_LIVE_QUADS: early pixel discard", log_arg("all", q.all),
@@ -318,18 +331,18 @@ std::array<u8, 32> switch_on_detail::build_digest() {
     hash.pod(em::shader_opt());
     return hash.finish256();
   };
-  // An early query for an unknown adapter must not supply the key once
-  // the device has selected its vendor and the corresponding forms.
+  // The normal single-device case shares one immutable digest. A later
+  // probe can change wave width or heap limits without changing PCI vendor.
+  // Keep at most one alternate target per thread, with no shared mutation.
   struct Digest {
-    std::once_flag ready;
-    std::array<u8, 32> id{};
+    Target target;
+    std::array<u8, 32> id;
   };
-  static std::array<Digest, static_cast<usize>(em::HostVendor::Intel) + 1> by_vendor{};
-  const auto slot = static_cast<usize>(vendor);
-  if (slot >= by_vendor.size()) return build();
-  auto& entry = by_vendor[slot];
-  std::call_once(entry.ready, [&] { entry.id = build(); });
-  return entry.id;
+  static const Digest first{target, build()};
+  if (first.target == target) return first.id;
+  static thread_local std::optional<Digest> alternate;
+  if (!alternate || !(alternate->target == target)) alternate = Digest{target, build()};
+  return alternate->id;
 }
 
 void fill_translator_hooks() {

@@ -39,6 +39,10 @@ const DescriptorHooks& hooks() noexcept {
   return h != nullptr ? *h : none;
 }
 
+// A descriptor table can be retired after its heap object has gone.
+// Reserve zero for a draw state that has yet to bind a heap.
+std::atomic<usize> g_next_heap_key{1};
+
 // The translator's limits where no hook keeps them.
 std::atomic<u32> g_view_limit{0}, g_title_limit{0};
 
@@ -49,6 +53,7 @@ std::atomic<u32> g_view_limit{0}, g_title_limit{0};
 class Heap {
  public:
   object::Object header;
+  const usize key = g_next_heap_key.fetch_add(1, std::memory_order_relaxed);
   HeapDesc desc;
   // The first descriptor: in `memory`, or in the title's own memory.
   u64 start;
@@ -79,11 +84,12 @@ class Heap {
 
 namespace {
 
-// A shader-visible heap's address range: start, end, heap.
+// A shader-visible heap's address range and identity.
 struct Range {
   u64 start;
   u64 end;
   const Heap* heap;
+  usize key;
 };
 
 // Shader-visible heaps by address range, for mirroring descriptor writes.
@@ -128,6 +134,8 @@ Heap::~Heap() {
 const Heap& heap_of(This self) noexcept { return *reinterpret_cast<const Heap*>(self); }
 
 bool samplers(const Heap& heap) noexcept { return heap.desc.kind == kSamplers; }
+
+usize heap_key(const Heap& heap) noexcept { return heap.key; }
 
 u64 start_of(const Heap& heap) noexcept { return heap.start; }
 
@@ -263,14 +271,12 @@ bool unmake_shown(u64 handle, ID3D12Resource* texture) {
   return host != nullptr && side().unmake_shown != nullptr && side().unmake_shown(host, slot->index, handle, texture);
 }
 
-void release_dynamic(usize heap, u32 first, u32 n) {
+void release_dynamic(usize key, u32 first, u32 n) {
   std::shared_lock lock(g_shader_heaps_mu);
-  const bool there = std::ranges::any_of(
-      g_shader_heaps, [&](const Range& r) { return reinterpret_cast<usize>(r.heap) == heap; });
-  if (!there) return;
-  // Registered heaps are live (removed when dropped).
+  const auto it = std::ranges::find(g_shader_heaps, key, &Range::key);
+  if (it == g_shader_heaps.end()) return;
   const host::HostHeap* host = nullptr;
-  if (reinterpret_cast<const Heap*>(heap)->host_got(host) && host != nullptr && side().release != nullptr)
+  if (it->heap->host_got(host) && host != nullptr && side().release != nullptr)
     side().release(host, first, n);
 }
 
@@ -1184,7 +1190,7 @@ Hresult create_heap(This, const HeapDesc* desc_ptr, const Iid* iid, This* out) {
   const bool visible = (desc.flags & kShaderVisible) != 0 && (desc.kind == kViews || desc.kind == kSamplers);
   auto* const made = new Heap(kFunctions.data(), desc, first, std::move(memory));
   if (visible)
-    shader_heaps_change([&](std::vector<Range>& heaps) { heaps.push_back({first, first + size, made}); });
+    shader_heaps_change([&](std::vector<Range>& heaps) { heaps.push_back({first, first + size, made, made->key}); });
   return object::hand_out(object::kDescriptorHeap, made, iid, kHeapIids, out);
 }
 

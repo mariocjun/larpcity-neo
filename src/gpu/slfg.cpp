@@ -488,6 +488,8 @@ struct State {
   std::deque<std::shared_ptr<void>> kept;
   // Render, motion-vector and output sizes of the last usable present.
   std::optional<std::array<std::array<u32, 2>, 3>> previous_sizes;
+  // The run of tagged presents that decides when generation is switched on.
+  detail::OnSettle settle;
 };
 
 std::mutex g_state_lock;
@@ -861,12 +863,14 @@ void before_present(u64 frame, std::array<u32, 2> size) {
     if (wanted != 0 && first_time(kOnceNoReflex)) {
       warn("Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
     }
+    (void)detail::settled_on(state.settle, false, state.on);
     switch_to(*functions, state, false, wanted, size);
     return;
   }
   const auto token = frame_token(*sl, detail::index(frame));
   if (!token) {
     if (first_time(kOnceNoToken)) warn(std::format("Streamline: no frame token frame={}", frame));
+    (void)detail::settled_on(state.settle, false, state.on);
     switch_to(*functions, state, false, wanted, size);
     return;
   }
@@ -917,7 +921,7 @@ void before_present(u64 frame, std::array<u32, 2> size) {
     state.kept.push_back(std::move(inputs->keep));
     if (state.kept.size() > 4) state.kept.pop_front();
   }
-  switch_to(*functions, state, tagged, wanted, size);
+  switch_to(*functions, state, detail::settled_on(state.settle, tagged, state.on), wanted, size);
   if (tagged && state.on) state.previous_sizes = sizes;
 }
 
@@ -1001,6 +1005,30 @@ void line(f64 frames) {
 }
 
 namespace detail {
+
+// Tagged presents in a row before generation is switched on again. The pairs seen in play were on for 0.12 to
+// 0.2 s (5 to 8 presents at 38 frames a second); 12 is past those and a third of a second at that rate.
+constexpr u32 kSettledRun = 12;
+std::atomic<u32> g_settled_run{kSettledRun};
+
+void set_settled_run(u32 presents) noexcept {
+  g_settled_run.store(presents == 0 ? kSettledRun : presents, std::memory_order_relaxed);
+}
+
+bool settled_on(OnSettle& settle, bool tagged, bool on_now) noexcept {
+  const u32 run = g_settled_run.load(std::memory_order_relaxed);
+  settle.tagged_run = tagged ? std::min(settle.tagged_run, run - 1) + 1 : 0;
+  const bool first = !settle.been_on;
+  settle.been_on = settle.been_on || on_now;
+  if (!tagged) return false;
+  // On already: it stays on while the inputs come. The first switch of a run is not held back: nothing was on
+  // to be reset, and the world's first frames get generation as before.
+  if (on_now || first) {
+    settle.been_on = true;
+    return true;
+  }
+  return settle.tagged_run >= run;
+}
 
 std::optional<usize> first_tried(const std::vector<std::optional<AdapterDesc>>& listed) {
   for (usize i = 0; i < listed.size(); ++i) {

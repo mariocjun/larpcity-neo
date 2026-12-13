@@ -202,6 +202,12 @@ struct Figures {
   double wait_longest_us = 0;
   // Submits that waited for the worker (a stream at its bound of blocks).
   u64 held = 0;
+  // Durations over 256 frames at 48 kHz. These counts overlap. Queue to end
+  // includes the worker's signal or wake and any skipped jobs during shutdown.
+  u64 caller_over = 0;
+  u64 wait_over = 0;
+  u64 worker_over = 0;
+  u64 queue_to_end_over = 0;
 };
 [[nodiscard]] Figures take_figures() noexcept;
 // Whether the connection's convolutions run on a worker (tests).

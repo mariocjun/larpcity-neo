@@ -583,8 +583,9 @@ struct MadeView {
   u8 release_kind = kNullKindOther;
 };
 // Makes the host descriptor for `view` at `at` (a CPU descriptor handle);
-// none if it cannot.
-[[nodiscard]] std::optional<MadeView> make(const View& view, usize at);
+// none if it cannot. Staging can ask for the exact buffer copy used to
+// make the descriptor. The output stays empty for other views.
+[[nodiscard]] std::optional<MadeView> make(const View& view, usize at, BufferCopy* owner = nullptr);
 // A null view of the kind `view` is, for a slot whose view the host cannot
 // make. Writes to it are dropped, reads give zeros.
 void null_for(const View& view, usize at);

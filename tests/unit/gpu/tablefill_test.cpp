@@ -3,6 +3,7 @@
 // the counts kept per thread until 256 additions; install()'s wiring (Windows), the tables saved and restored.
 #include <array>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -113,6 +114,27 @@ TEST(tablefill_persistent_tables_read_once_made) {
   tf::written(0x9060, 32);
   CK(tf::writes(2) == 2 && tf::writes(0) == 1 && tf::writes(1) == 0 && tf::writes(7) == 0);
   CK(g_lines >= 1);
+}
+
+TEST(tablefill_written_saturates_ranges_at_address_limit) {
+  Calls calls;
+  Layout layout(1, {1, 0, 0, 0, 0, 0}, {0});
+  struct Object {
+    u64 layout;
+    u64 table;
+  } object{layout.at(), std::numeric_limits<u64>::max() - 15};
+  const usize array[] = {reinterpret_cast<usize>(&object)};
+  u8 made = 1;
+  tf::persistent_tables(reinterpret_cast<usize>(array), 1, reinterpret_cast<usize>(&made),
+                        offsetof(Object, layout), offsetof(Object, table));
+  const u64 start = object.table;
+  CK(tf::unfilled(start).kind == tf::Described::Kind::Persistent);
+  CK(tf::writes(0) == 0);
+
+  // This range crosses the top of the address space. Its end must saturate
+  // so the table near UINT64_MAX is still counted.
+  tf::written(start + 4, std::numeric_limits<u64>::max());
+  CK(tf::writes(0) == 1);
 }
 
 TEST(tablefill_counts_go_to_the_total_256_at_a_time) {

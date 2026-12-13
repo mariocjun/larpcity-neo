@@ -142,8 +142,10 @@ struct Program {
 inline constexpr std::string_view kUnreachableJoin = "a join reached from unreachable code";
 
 // Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
-// count. Fails on instructions the IR cannot express yet (Unsupported).
-[[nodiscard]] std::expected<Program, ShaderError> build(std::span<const u8> code, bool wave64, u16 vgprs);
+// count. The optional retry also pairs isolated lifetimes in reused
+// VGPR lanes after proving their reaching definitions on every path.
+[[nodiscard]] std::expected<Program, ShaderError> build(std::span<const u8> code, bool wave64, u16 vgprs,
+                                                        bool pair_reused = false);
 
 // `p` with its blocks changed by `edit`, in SSA form anew: `edit` sees the
 // blocks without phis and may change instructions and exits; predecessors

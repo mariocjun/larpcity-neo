@@ -71,6 +71,8 @@ using by_hash::rules_for;
 // host-specific forms): 32 lets console wave64 compute programs whose
 // cross-lane code stays inside 32-lane halves run in waves of 32.
 void set_host_max_wave(u32 lanes) noexcept;
+// The device capability, independent of a temporary lane-pair lowering.
+[[nodiscard]] u32 host_max_wave() noexcept;
 // Whether lowering uses the forms for an adapter limited to 32 lanes.
 [[nodiscard]] bool host_uses_wave32() noexcept;
 // One byte in the translation, offline index and pipeline cache identities.
@@ -99,11 +101,19 @@ inline constexpr u8 kIntelCommittedGuard = 1;
 // When all are off, append nothing to the existing key.
 void hash_intel_forms(Blake3& hash, u8 forms) noexcept;
 
-// Empty and absent settings share a cache key. On AMD and Intel use signatures
-// and pipeline validation records that agree with the Windows SDK validator.
+// A wrapper can report the NVIDIA vendor ID on a 64-lane device. Do not
+// infer this profile from a missing wave query or a temporary lowering.
+[[nodiscard]] constexpr bool nvidia_wave64(HostVendor vendor, u32 max_wave) noexcept {
+  return vendor == HostVendor::Nvidia && max_wave == 64;
+}
+void hash_wave_profile(Blake3& hash, HostVendor vendor, u32 max_wave) noexcept;
+
+// Empty and absent settings share a cache key. Use SDK container metadata
+// on AMD, Intel and devices reporting the mixed vendor and wave profile.
 // LARP_DXIL_LAYOUT=original selects the earlier layout for comparisons.
-[[nodiscard]] constexpr bool sdk_layout_for(HostVendor vendor, std::string_view setting) noexcept {
-  return setting.empty() ? (vendor == HostVendor::Amd || vendor == HostVendor::Intel) : setting == "sdk";
+[[nodiscard]] constexpr bool sdk_layout_for(HostVendor vendor, std::string_view setting, u32 max_wave = 0) noexcept {
+  if (!setting.empty()) return setting == "sdk";
+  return vendor == HostVendor::Amd || vendor == HostVendor::Intel || nvidia_wave64(vendor, max_wave);
 }
 
 // LARP_HEAP_FIRST_LANE=1 is experimental on AMD. Its cache key belongs to

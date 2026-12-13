@@ -351,9 +351,10 @@ void remake(u64 handle, host::By by);
 // Makes the host slot behind `handle` null if it shows `texture`, a texture
 // whose memory the title released, at the end of the slot's linger. True if it did.
 bool unmake_shown(u64 handle, ID3D12Resource* texture);
-// Gives back dynamic slots of the host heap behind the title heap at `heap`,
-// if that heap still exists.
-void release_dynamic(usize heap, u32 first, u32 n);
+// A list can outlive both the heap and a reallocation at the same address.
+// Cache and release its dynamic slots by this identity, never by address.
+[[nodiscard]] usize heap_key(const Heap& heap) noexcept;
+void release_dynamic(usize key, u32 first, u32 n);
 
 // ---- Slots waiting for a texture's host copy ----
 

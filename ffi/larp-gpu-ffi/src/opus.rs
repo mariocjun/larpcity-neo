@@ -29,6 +29,9 @@ pub unsafe extern "C" fn larp_rs_opus_free(decoder: *mut OpusDecoder) {
 /// `OpusDecoder::reset_state`: false if it failed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn larp_rs_opus_reset(decoder: *mut OpusDecoder) -> bool {
+    if decoder.is_null() {
+        return false;
+    }
     // SAFETY: a decoder from `larp_rs_opus_new`, used by one thread at a time.
     unsafe { &mut *decoder }.reset_state().is_ok()
 }
@@ -44,12 +47,23 @@ pub unsafe extern "C" fn larp_rs_opus_decode(
     pcm: *mut f32,
     max_frames: usize,
 ) -> i32 {
+    if decoder.is_null() || max_frames == 0 {
+        return -1;
+    }
     // SAFETY: a decoder from `larp_rs_opus_new`, used by one thread at a time;
     // `len` bytes at `packet`; room for `max_frames` frames at `pcm`.
     let (decoder, packet, pcm) = unsafe {
         let decoder = &mut *decoder;
-        let samples = max_frames * decoder.channels();
-        (decoder, std::slice::from_raw_parts(packet, len), std::slice::from_raw_parts_mut(pcm, samples))
+        let Some(samples) = max_frames.checked_mul(decoder.channels()) else { return -1 };
+        if samples > isize::MAX as usize / std::mem::size_of::<f32>() || len > isize::MAX as usize {
+            return -1;
+        }
+        if (len != 0 && packet.is_null()) || pcm.is_null() {
+            return -1;
+        }
+        let packet = if len == 0 { &[] } else { std::slice::from_raw_parts(packet, len) };
+        let pcm = std::slice::from_raw_parts_mut(pcm, samples);
+        (decoder, packet, pcm)
     };
     match decoder.decode(packet, max_frames, pcm) {
         Ok(frames) => frames as i32,
@@ -127,5 +141,31 @@ mod tests {
         if let Ok(path) = std::env::var("LARP_APU_CORPUS") {
             std::fs::write(path, corpus).expect("writing the corpus");
         }
+    }
+
+    #[test]
+    fn wrappers_refuse_null_pointers_and_unrepresentable_lengths() {
+        assert!(!unsafe { larp_rs_opus_reset(std::ptr::null_mut()) });
+        assert_eq!(unsafe { larp_rs_opus_decode(std::ptr::null_mut(), std::ptr::null(), 1, std::ptr::null_mut(), 1) }, -1);
+
+        let decoder = larp_rs_opus_new(1);
+        assert!(!decoder.is_null());
+        let mut pcm = [0.0f32; 960];
+        assert_eq!(unsafe { larp_rs_opus_decode(decoder, std::ptr::null(), 1, pcm.as_mut_ptr(), 960) }, -1);
+        assert_eq!(unsafe { larp_rs_opus_decode(decoder, [0u8].as_ptr(), 1, std::ptr::null_mut(), 960) }, -1);
+        assert_eq!(unsafe { larp_rs_opus_decode(decoder, [0u8].as_ptr(), 1, pcm.as_mut_ptr(), 0) }, -1);
+        assert_eq!(
+            unsafe { larp_rs_opus_decode(decoder, [0u8].as_ptr(), 1, pcm.as_mut_ptr(), usize::MAX) },
+            -1
+        );
+        unsafe { larp_rs_opus_free(decoder) };
+
+        let stereo = larp_rs_opus_new(2);
+        assert!(!stereo.is_null());
+        assert_eq!(
+            unsafe { larp_rs_opus_decode(stereo, [0u8].as_ptr(), 1, pcm.as_mut_ptr(), usize::MAX) },
+            -1
+        );
+        unsafe { larp_rs_opus_free(stereo) };
     }
 }

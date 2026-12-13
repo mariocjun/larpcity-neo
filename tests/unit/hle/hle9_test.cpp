@@ -862,6 +862,7 @@ TEST(settings_file_and_environment_into_a_block) {
 #include <thread>
 
 #include "larp/hle/perf_switch.h"
+#include "larp/hle/worker.h"
 
 namespace {
 
@@ -1021,6 +1022,51 @@ Outcome session(u32 process, bool worker, int rounds) {
 }
 
 }  // namespace
+
+TEST(audio_latency_counts_use_a_strict_reference_and_reset) {
+  const u64 limit = hle::OverQuantum::limit_ticks();
+  const double reference = 256.0 * 1e9 / 48000.0;
+  CHECK(thread::ticks_to_ns(limit) <= reference + 0.001);
+  CHECK(thread::ticks_to_ns(limit + 1) >= reference - 0.001);
+  hle::Spent spent;
+  spent.add(0);
+  spent.add(limit);
+  spent.add(limit + 1);
+  const auto sample = spent.take();
+  CHECK(sample.count == 3 && sample.over == 1 && sample.longest == limit + 1);
+  CHECK(spent.take().over == 0);
+
+  // Two individually short stages can span a whole quantum together.
+  REQUIRE(limit > 1);
+  hle::OverQuantum combined;
+  spent.add(limit / 2);
+  spent.add(limit - limit / 2 + 1);
+  combined.add(limit + 1);
+  CHECK(spent.take().over == 0);
+  CHECK(combined.take() == 1);
+  CHECK(combined.take() == 0);
+}
+
+TEST(apu_queue_full_returns_include_retries_on_both_paths) {
+  for (const bool worker : {false, true}) {
+    const AudioWorker w(worker);
+    apu::ConnectOutput out{};
+    apu::Connection* c = connect(1, 1, 0, &out);
+    REQUIRE(c != nullptr);
+    CHECK(apu::detail::on_worker(c) == worker);
+    (void)apu::detail::take_figures();
+    const auto note = id_of(apu::kNotify, 0, 1);
+    CHECK(apu::XApuEnqueueCommand(c, &note, nullptr) == 0);
+    CHECK(apu::XApuEnqueueCommand(c, &note, nullptr) == apu::kQueueFull);
+    CHECK(apu::XApuEnqueueCommand(c, &note, nullptr) == apu::kQueueFull);
+    CHECK(apu::XApuDisconnect(c) == 0);
+    const auto figures = apu::detail::take_figures();
+    CHECK(figures.calls == 3 && figures.queue_full_returns == 2);
+    CHECK(figures.caller_over <= figures.calls);
+    CHECK(figures.queue_to_end_over <= figures.worker_commands);
+    CHECK(apu::detail::take_figures().queue_full_returns == 0);
+  }
+}
 
 // The oracle: the worker path gives the results and the samples of the
 // inline path, bit for bit, for each kind of connection.
@@ -1205,6 +1251,7 @@ TEST(apu_worker_with_a_queueing_and_a_dequeueing_thread) {
   CHECK(apu::XApuDisconnect(c) == 0);
   const apu::detail::Figures figures = apu::detail::take_figures();
   CHECK(figures.worker_commands == kCommands);
+  CHECK(figures.queue_full_returns == refused);
   CHECK(figures.calls >= kCommands);
   apu::set_decoder({});
 }

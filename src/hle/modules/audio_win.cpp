@@ -535,6 +535,16 @@ struct DecoderContext {
     // decoding changes its input-valid bits or loop count.
     live.set_field(word, shift, bits, value);
   }
+
+  // The title can refill an input as soon as its valid bit clears. The
+  // last frame can keep the ring full until then, so choose the queued
+  // input now, before a refill makes both inputs valid again.
+  void finish_input(u32 current) {
+    const u32 other = 1u - current;
+    if (field(0, 20 + other, 1) != 0) set_field(4, 31, 1, other);
+    set_field(2, 0, 26, 0);
+    set_field(0, 20 + current, 1, 0);
+  }
 };
 
 void wake_decoder();
@@ -555,7 +565,7 @@ struct Xma {
   void enable(u32 index) const;
   void disable(u32 index) const;
   void advance_read(u32 index, u32 blocks) const;
-  void pump(std::vector<u32>& busy) const;
+  void pump(std::vector<u32>& busy, const std::atomic<bool>* dirty) const;
 };
 
 // Written only when the context arrays are allocated or released.
@@ -668,7 +678,7 @@ void Xma::advance_read(u32 index, u32 blocks) const {
 // Fills enabled contexts one block per round, releasing the voice's lock
 // between blocks. `busy` is the caller's list, kept between passes for its
 // memory.
-void Xma::pump(std::vector<u32>& busy) const {
+void Xma::pump(std::vector<u32>& busy, const std::atomic<bool>* dirty) const {
   if (array == 0) return;
   const auto start = Clock::now();
   busy.clear();
@@ -676,33 +686,25 @@ void Xma::pump(std::vector<u32>& busy) const {
     if (slots[i].state.load(std::memory_order_acquire) != kSlotInactive) busy.push_back(i);
   }
   u32 active = 0;
-  bool first = true;
-  // Each round keeps the contexts it wrote a block for.
-  while (!busy.empty()) {
-    usize kept = 0;
-    for (usize i = 0; i < busy.size(); ++i) {
-      const u32 index = busy[i];
-      const auto context = this->context(index);
-      if (!context) continue;
-      Slot& slot = slots[index];
-      const u8 state = slot.state.load(std::memory_order_acquire);
-      if (state == kSlotInactive) continue;
-      if (state == kSlotDrained) {
-        // Nothing to do until the title gives it a valid input again.
-        const std::lock_guard ring(slot.ring_lock);
-        if (context->field(0, 20, 2) == 0) continue;
-      }
-      const std::lock_guard guard(slot.voice_lock);
-      if (!slot.voice) continue;
-      Voice& voice = *slot.voice;
-      active += first ? 1u : 0u;
-      const bool more = step(*context, voice, slot.ring_lock);
-      slot.state.store(voice.ended && voice.pcm.empty() ? kSlotDrained : kSlotActive, std::memory_order_release);
-      if (more) busy[kept++] = index;
+  detail::pump_xma_rounds(busy, dirty, [&](u32 index, bool first) {
+    const auto context = this->context(index);
+    if (!context) return false;
+    Slot& slot = slots[index];
+    const u8 state = slot.state.load(std::memory_order_acquire);
+    if (state == kSlotInactive) return false;
+    if (state == kSlotDrained) {
+      // Nothing to do until the title gives it a valid input again.
+      const std::lock_guard ring(slot.ring_lock);
+      if (context->field(0, 20, 2) == 0) return false;
     }
-    busy.resize(kept);
-    first = false;
-  }
+    const std::lock_guard guard(slot.voice_lock);
+    if (!slot.voice) return false;
+    Voice& voice = *slot.voice;
+    active += first ? 1u : 0u;
+    const bool more = step(*context, voice, slot.ring_lock);
+    slot.state.store(voice.ended && voice.pcm.empty() ? kSlotDrained : kSlotActive, std::memory_order_release);
+    return more;
+  });
   const u64 took_ms = elapsed_us(start) / 1000;
   if (took_ms >= 4) {
     LARP_LOG(Debug, "audio", "slow XMA decoding pass", log_arg("active", active), log_arg("ms", took_ms));
@@ -710,6 +712,42 @@ void Xma::pump(std::vector<u32>& busy) const {
 }
 
 i16 saturating_abs(i16 v) { return v == INT16_MIN ? INT16_MAX : static_cast<i16>(v < 0 ? -v : v); }
+
+// A frame can start in the last packet of one input and finish in the
+// first packet of the other. Only retry a failed read when both inputs
+// are valid and the second header accounts for the missing bits exactly.
+std::optional<xma::FrameMeta> read_split_frame(const ContextWords& words, u32 current, std::span<const u8> data,
+                                               usize at, std::vector<u8>& out) {
+  constexpr usize kPacketBits = xma::kPacketBytes * 8;
+  const u32 other = 1u - current;
+  const u32 packets = words.field(other, 0, 12);
+  if (words.field(0, 20 + other, 1) == 0 || packets == 0) return std::nullopt;
+  if (at / kPacketBits + 1 != data.size() / xma::kPacketBytes) return std::nullopt;
+  const auto last = data.last(xma::kPacketBytes);
+  const auto header = xma::packet(last, 0);
+  const usize start = at % kPacketBits;
+  if (!header || header->skip != 0 || header->frames == 0 || start < 32u + header->first_frame_bit)
+    return std::nullopt;
+
+  const auto next = heap_bytes(words.get(5 + other) & ~0x7ffu, usize{packets} * xma::kPacketBytes);
+  if (!next) return std::nullopt;
+  const auto head = xma::packet(next->bytes, 0);
+  if (!head || head->frames == 0 || head->first_frame_bit == 0 || 32u + head->first_frame_bit >= kPacketBits)
+    return std::nullopt;
+
+  // Both heap slices remain live. Bound the copy to two packets regardless
+  // of the input sizes, and use the usual reader even for a split length.
+  std::array<u8, 2 * xma::kPacketBytes> joined;
+  std::memcpy(joined.data(), last.data(), xma::kPacketBytes);
+  std::memcpy(joined.data() + xma::kPacketBytes, next->bytes.data(), xma::kPacketBytes);
+  const auto frame = xma::read_frame_into(joined, start, out);
+  if (!frame || frame->bits != kPacketBits - start + head->first_frame_bit ||
+      frame->next != kPacketBits + 32 + head->first_frame_bit)
+    return std::nullopt;
+  // Keep loop positions relative to the current input. Its successor will
+  // begin at its own first_frame_bit, after the bits just decoded here.
+  return xma::FrameMeta{frame->bits, at, std::nullopt};
+}
 
 // Decodes the next frame of the current input into `voice.pcm`; false when
 // there is nothing left to decode.
@@ -750,7 +788,7 @@ bool decode(DecoderContext& context, Voice& voice) {
   const u32 packets = current == 0 ? context.field(0, 0, 12) : context.field(1, 0, 12);
   const auto data = heap_bytes(address & ~0x7ffu, static_cast<usize>(packets) * xma::kPacketBytes);
   if (!data) {
-    context.set_field(0, 20 + current, 1, 0);
+    context.finish_input(current);
     return true;
   }
   usize at = context.field(2, 0, 26);
@@ -758,10 +796,11 @@ bool decode(DecoderContext& context, Voice& voice) {
     const auto head = xma::packet(data->bytes, 0);
     at = 32 + (head ? static_cast<usize>(head->first_frame_bit) : 0);
   }
-  const auto frame = xma::read_frame_into(data->bytes, at, voice.frame_buf);
+  auto frame = xma::read_frame_into(data->bytes, at, voice.frame_buf);
+  if (!frame) frame = read_split_frame(context.words, current, data->bytes, at, voice.frame_buf);
   if (!frame) {
     // This input is used up.
-    context.set_field(0, 20 + current, 1, 0);
+    context.finish_input(current);
     return true;
   }
   if (!voice.decoder) voice.decoder.emplace(channels, context.rate());
@@ -803,8 +842,11 @@ bool decode(DecoderContext& context, Voice& voice) {
     // one, its last.
     voice.skip = static_cast<usize>(context.field(1, 17, 3)) * xma::kSubframeSamples;
   }
-  if (next == 0) context.set_field(0, 20 + current, 1, 0);
-  context.set_field(2, 0, 26, static_cast<u32>(next));
+  if (next == 0) {
+    context.finish_input(current);
+  } else {
+    context.set_field(2, 0, 26, static_cast<u32>(next));
+  }
   return true;
 }
 
@@ -877,7 +919,7 @@ DWORD WINAPI decoder_main(void*) {
     {
       XmaState& state = xma_state();
       const std::shared_lock guard(state.lock);
-      state.xma.pump(busy);
+      state.xma.pump(busy, &g_dirty);
     }
     if (g_dirty.load(std::memory_order_acquire)) continue;
     g_parked.store(true, std::memory_order_seq_cst);
@@ -1249,7 +1291,7 @@ void pump_once() {
   std::vector<u32> busy;
   XmaState& state = xma_state();
   const std::shared_lock guard(state.lock);
-  state.xma.pump(busy);
+  state.xma.pump(busy, nullptr);
 }
 
 std::optional<usize> produced(u32 index) {

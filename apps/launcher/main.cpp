@@ -8,6 +8,8 @@
 //                                    named), waits, and ends with larp.exe's exit code (2: not started)
 //   LarpNeo.exe --render-test <dir>  no window: draws every page into PNG files (render_test.cpp)
 //   --root <dir>                     the package's folder, instead of the program's own (for the tests)
+//   --launcher-language auto|en|zh-CN
+//                                    this window's language only; auto follows the Windows UI language
 //
 // No network unless "Check for a new Neo test" is pressed; no administrator rights unless the NVIDIA shader
 // heap button is pressed; nothing is written outside the package's folder.
@@ -26,6 +28,7 @@
 #include <vector>
 
 #include "app.h"
+#include "localization.h"
 #include "render_test.h"
 #include "ui.h"
 
@@ -330,6 +333,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   std::optional<Console> console;
   std::optional<Input> input;
   std::optional<bool> intro;
+  std::wstring launcher_language = L"auto";
   for (usize i = 0; i < args.size(); ++i) {
     const std::wstring& a = args[i];
     const bool more = i + 1 < args.size();
@@ -341,6 +345,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     else if (a == L"--input" && more) input = input_of(utf8(args[++i]));
     else if (a == L"--intro") intro = true;
     else if (a == L"--no-intro") intro = false;
+    else if (a == L"--launcher-language") {
+      if (!more) {
+        std::fprintf(stderr, "LarpNeo: --launcher-language requires auto, en or zh-CN\n");
+        return 2;
+      }
+      launcher_language = args[++i];
+    }
+  }
+
+  wchar_t windows_language[LOCALE_NAME_MAX_LENGTH]{};
+  (void)LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), windows_language,
+                         LOCALE_NAME_MAX_LENGTH, 0);
+  if (!localization::select(launcher_language, windows_language)) {
+    std::fprintf(stderr, "LarpNeo: --launcher-language is auto, en or zh-CN\n");
+    return 2;
   }
 
   const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);

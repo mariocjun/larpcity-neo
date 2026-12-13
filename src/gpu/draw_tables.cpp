@@ -41,7 +41,7 @@ struct TablesReal {
   static void readable(const HostList* list, ViewKind kind, const View& view) {
     (void)draw::readable(list, kind, view, nullptr);
   }
-  static usize key(const descriptor::Heap& heap) { return reinterpret_cast<usize>(&heap); }
+  static usize key(const descriptor::Heap& heap) { return descriptor::heap_key(heap); }
   static bool region_in(const descriptor::host::HostHeap& host) { return descriptor::stage::region_in(host.heap()); }
   Counts counts_now(const HostList* list) const {
     const u64 live = st->live.begin();

@@ -1,3 +1,4 @@
+#include <limits>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -6,6 +7,14 @@
 #include "larp/core/containers/flat_map.h"
 
 using namespace larp;
+
+TEST(flat_map_capacity_rounding_rejects_overflow) {
+  CHECK(flat_map_detail::capacity_for(0) == 8);
+  CHECK(flat_map_detail::capacity_for(7) == 8);
+  CHECK(flat_map_detail::capacity_for(8) == 16);
+  CHECK(flat_map_detail::capacity_for(16, 16) == std::nullopt);
+  CHECK(flat_map_detail::capacity_for(std::numeric_limits<usize>::max()) == std::nullopt);
+}
 
 TEST(flat_map_basic) {
   FlatMap<u64, int> m;

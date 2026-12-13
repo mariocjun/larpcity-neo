@@ -556,10 +556,12 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
   k.submitting(2, runs.size());
   // Behind every copy the copy queue was sent so far, as above.
   k.behind_copies(host, queues::kGraphics);
+  bool fence_removed = false;
   {
     const u64 sending = k.now_us();
     std::expected<void, WinError> waited;
-    if (const auto value = k.send_lists(host, submitted, queues::kGraphics, lists); value) {
+    const auto value = k.send_lists(host, submitted, queues::kGraphics, lists);
+    if (value) {
       k.card_sent(host, queues::kGraphics);
       waited = k.set_event(host, *value);
     } else {
@@ -572,15 +574,24 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
       return std::nullopt;
     }
     k.working(false);
-    {
+    const auto completed = [&] {
       const auto waiting = submitzones::within(submitzones::Kind::Landings);
-      k.wait_event(host);
-    }
+      return k.wait_event(host);
+    }();
     k.stood(sending);
     k.working(true);
+    if (!completed) {
+      k.fail(std::format("waiting for graphics fence {} failed ({})", *value, error_text(completed.error())));
+      return std::nullopt;
+    }
+    if (*completed < *value) {
+      k.fail(std::format("graphics fence event woke at {} before the requested value {}", *completed, *value));
+      return std::nullopt;
+    }
+    // Device removal can wake all fence events and report UINT64_MAX.
+    fence_removed = *completed == ~u64{0};
   }
-  k.layers_unread();
-  retirement().finished.store(number, std::memory_order_seq_cst);
+  if (!fence_removed) k.layers_unread();
   const u64 gpu = since(prepared);
   report_counters().submission_us[0].fetch_add(saturating_sub(prepared, started), std::memory_order_relaxed);
   report_counters().submission_us[1].fetch_add(gpu, std::memory_order_relaxed);
@@ -591,7 +602,7 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
     k.say(false, std::format("host submission: slow, over 250 ms ms={} lists={} pipelines={}", gpu / 1000, runs.size(),
                              debug_names(names)));
   }
-  if (k.removed(host)) {
+  if (k.removed(host) || fence_removed) {
     // Flights sent ahead were settled before this submission was sent: the card stood in one of these lists.
     for (usize n = 0; n < runs.size(); ++n) {
       k.say(true, std::format("the submission at the removal, list {} of {}: pipelines {}", n, runs.size(),
@@ -602,6 +613,8 @@ Submitted submit(Host& host, std::span<const list::HostList* const> runs, bool l
     k.fail(std::format("host GPU device removed after a submission of {} lists{}{}", runs.size(), data, notes));
     return std::nullopt;
   }
+  // Other threads may release resources as soon as they observe this number.
+  retirement().finished.store(number, std::memory_order_seq_cst);
   k.submitting(3, runs.size());
   // What shaders wrote goes back before the bottom-of-pipe writes, which tell the title the GPU is done; each range
   // once per submission, however many dispatches declared it.

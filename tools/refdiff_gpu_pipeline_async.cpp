@@ -106,9 +106,10 @@ struct FakeCalls {
     if (!g_switches.quad_waits) g_switches.quad_waits = var("LARP_QUAD_VARIANT_WAIT") == std::optional<std::string_view>("1");
     return *g_switches.quad_waits;
   }
-  bool async_pipelines_opt_in() const {
+  // Compare the reference's one-miss behavior with the unchanged fixture.
+  make::detail::MissPolicy miss_policy() const {
     if (!g_switches.async_on) g_switches.async_on = make::detail::async_pipelines_asked(var("LARP_ASYNC_PIPELINES"));
-    return *g_switches.async_on;
+    return *g_switches.async_on ? make::detail::MissPolicy::Worker : make::detail::MissPolicy::Once;
   }
   bool profile_wait() const { return false; }
   bool waits_for_all() const { return g_waits_all; }
@@ -218,7 +219,8 @@ void one_case() {
       case 9: {
         bool b[4];
         for (bool& x : b) x = r(2) == 0;
-        const bool s = make::detail::should_skip_wait_in_play(b[0], b[1], b[2], b[3]);
+        const bool s = make::detail::should_skip_wait_in_play(
+            b[0], b[1], b[2], b[3] ? make::detail::MissPolicy::Worker : make::detail::MissPolicy::Once);
         g_said += std::format(" s{}{}{}{}={}", b[0] ? 1 : 0, b[1] ? 1 : 0, b[2] ? 1 : 0, b[3] ? 1 : 0, s ? 1 : 0);
         break;
       }

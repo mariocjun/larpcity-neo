@@ -200,7 +200,18 @@ ho::RelayBackCalls stand_back_calls() {
     if (failed) return std::unexpected(err());
     return {};
   };
-  b.wait_card = [](void* event, const char* what) { say(std::format("wait_card e{} {}", id(event), what)); };
+  b.wait_card = [](void* event, const char* what) -> u32 {
+    say(std::format("wait_card e{} {}", id(event), what));
+    return 0;
+  };
+  b.wait_readback = [](ID3D12Fence* fence, u64 value, void* event, u32) {
+    const auto& calls = ho::relay_back_calls();
+    auto armed = calls.set_event_on_completion(fence, value, event);
+    if (armed) calls.wait_card(event, "a mip level read back");
+    return armed;
+  };
+  // These stand-ins execute immediately. Delayed and removed fences have dedicated unit cases.
+  b.completed = [](ID3D12Fence*) { return ~u64{0} - 1; };
   b.read_back_buffer = [](ho::Host&, gp::hostmem::Pool pool, u64 size) -> ID3D12Resource* {
     if (bad()) {
       say(std::format("read_back_buffer {} {} none", pool_name(pool), size));

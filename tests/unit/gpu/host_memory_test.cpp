@@ -175,8 +175,14 @@ TEST(gpu_host_memory_write_mapped_by_pieces) {
   CK(g_said == std::vector<std::string>{"read"});
   // wait_card: noted as a card wait around an endless wait.
   stand_in(false);
-  ho::wait_card(nullptr, "test");
+  CK(ho::wait_card(nullptr, "test") == 0);
   CK(g_said == (std::vector<std::string>{"doing", "wait", "done"}));
+  g_said.clear();
+  auto calls = ho::memory_calls();
+  calls.wait = [](void*, u32) { return ~u32{0}; };
+  ho::set_memory_calls(calls);
+  CK(ho::wait_card(nullptr, "failed") == ~u32{0});
+  CK(g_said == (std::vector<std::string>{"doing", "done"}));
 }
 
 TEST(gpu_host_memory_reader_and_pieces) {

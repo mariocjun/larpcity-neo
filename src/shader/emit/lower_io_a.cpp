@@ -1004,6 +1004,9 @@ void Lower::image(const ir::Inst& inst, usize b, usize i) {
     }
     if (call) {
       const auto [op_name, opcode] = *call;
+      // SampleLevel has no minimum-LOD argument. Apply it to the final level
+      // for vertex/mesh samples and cubes with explicit gradients.
+      if (opcode == 62 && has_cl) args.back() = binary(35, args.back(), clamp);  // FMax
       for (const V each : shs) {
         args[1] = each;
         rs.push_back(s_.op(c, op_name, Attr::ReadOnly, s_.t.res_ret, opcode, args));

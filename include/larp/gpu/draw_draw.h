@@ -90,9 +90,20 @@ template <class A, class St>
 // State::set_hud_scissors: the title's scissors (in 3840x2160) onto the
 // interface's viewport, set on the list. `a`: scissors.
 template <class A, class St>
-void set_hud_scissors_by(A& a, St& st, const HostList* list, const Viewport& viewport) {
-  map_hud_scissors_into(st.hud_scissors, st.scissors, viewport);
+void set_hud_scissors_by(A& a, St& st, const HostList* list, const Viewport& viewport, bool full_frontend = false) {
+  constexpr Rect full[] = {{0, 0, 3840, 2160}};
+  const auto source = full_frontend ? std::span<const Rect>(full) : std::span<const Rect>(st.scissors);
+  map_hud_scissors_into(st.hud_scissors, source, viewport);
   a.scissors(list, st.hud_scissors);
+}
+
+template <class A, class St>
+[[nodiscard]] bool legacy_hud_target_by(A& a, const St& st) {
+  if (st.targets.size() != 1) return false;
+  const auto resource = a.host_copy_made(st.targets[0]);
+  if (!resource) return false;
+  const std::array<u64, 3> desc = a.texture_desc(*resource);
+  return hud_layout::draw_target(desc[0], desc[1], desc[2]);
 }
 
 // State::hud_viewport: with the interface laid out anew (hud_layout), a draw
@@ -107,14 +118,8 @@ template <class A, class St>
 [[nodiscard]] std::optional<Viewport> hud_viewport_by(A& a, St& st, bool* layout_target = nullptr) {
   if (layout_target) *layout_target = false;
   if (!a.hud_layout_active()) return std::nullopt;
-  if (st.targets.size() != 1) return std::nullopt;
-  const usize target = st.targets[0];
-  const auto resource = a.host_copy_made(target);
-  if (!resource) return std::nullopt;
-  const std::array<u64, 3> desc = a.texture_desc(*resource);
-  if (st.viewports.size() != 1) return std::nullopt;
+  if (!legacy_hud_target_by(a, st) || st.viewports.size() != 1) return std::nullopt;
   const Viewport viewport = st.viewports[0];
-  if (!hud_layout::draw_target(desc[0], desc[1], desc[2])) return std::nullopt;
   if (layout_target) *layout_target = true;
   if (!(viewport.x == 0.0f && viewport.y == 0.0f && viewport.width == 3840.0f && viewport.height == 2160.0f)) {
     return std::nullopt;
@@ -235,19 +240,28 @@ void draw_by(A& a, St& st, const HostList* list, u32 vertices, u32 instances, u3
     bool layout_target = false;
     auto hud = hud_viewport_by(a, st, &layout_target);
     std::optional<Viewport> frontend;
+    bool full_frontend = false;
     if (!hud && count == 3 && instances == 1) {
       frontend = native_frontend_viewport_by(a, st);
-      // The presenter blends this exact target at full width. The front-end
-      // check just converted the native viewport to a 4K interface viewport.
-      if (frontend && layout_target && st.viewports[0].width * 9.0f > st.viewports[0].height * 16.0f) {
-        hud = a.hud_layout_viewport(*frontend, false);
+      if (frontend && st.viewports[0].width * 9.0f > st.viewports[0].height * 16.0f) {
+        // With radar layout the presenter blends this target at full width.
+        if (layout_target) hud = a.hud_layout_viewport(*frontend, false);
+        // An exact full-output clip must cover the replacement viewport too.
+        // Keeping its 1440 native rows would crop the 2160-row interface.
+        // Partial clips retain the existing authored coordinates.
+        if (st.scissors.size() == 1) {
+          const Rect& r = st.scissors[0];
+          full_frontend = r.left == 0 && r.top == 0 && static_cast<f32>(r.right) == st.viewports[0].width &&
+                          static_cast<f32>(r.bottom) == st.viewports[0].height &&
+                          (layout_target || legacy_hud_target_by(a, st));
+        }
       }
     }
     const auto& applied = hud ? hud : frontend;
-    if (hud) set_hud_scissors_by(a, st, list, *hud);
+    if (hud || full_frontend) set_hud_scissors_by(a, st, list, *applied, full_frontend);
     if (applied) a.viewports(list, std::span<const Viewport>(&*applied, 1));
     a.draw_instanced(list, count, instances, from, first_instance);
-    if (hud) a.scissors(list, st.scissors);
+    if (hud || full_frontend) a.scissors(list, st.scissors);
     if (applied) a.viewports(list, st.viewports);
     a.drawn();
   }

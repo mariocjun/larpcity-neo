@@ -114,17 +114,24 @@ const Look& look_locked() {
 
 bool initialized() { return g_hooks.host_initialized && g_hooks.host_initialized(); }
 
-std::pair<std::optional<Figures>, u64> look() {
+Look look() {
   // Before the look is kept, a later caller with a host gets its own.
-  if (!initialized()) return {std::nullopt, 0};
+  if (!initialized()) return {};
   const std::lock_guard lock(g_look_lock);
-  const Look& l = look_locked();
-  return {l.figures, l.streamed[0]};
+  return look_locked();
+}
+
+Figures with_streamed(const Figures& f, u64 before, u64 live_used = 0) {
+  const auto heaps = texheap::bytes();
+  return detail::with_heap_growth(f, before, heaps ? (*heaps)[0] : before, live_used);
 }
 
 // Copies and optional whole geometry share one allowance. A new sample must
 // neither lose an approval nor charge it against a different budget.
-bool charge_locked(const Figures& f, u64 bytes) {
+bool charge_locked(Figures f, u64 bytes, u64 live_used = 0) {
+  // Skip the allocator query when the sample alone rules this out.
+  if (!detail::may_place_by(f, g_look.placed_since, bytes)) return false;
+  f = with_streamed(f, g_look.streamed[0], live_used);
   if (!detail::may_place_by(f, g_look.placed_since, bytes)) return false;
   g_look.placed_since += bytes;
   return true;
@@ -145,7 +152,7 @@ void ask(std::optional<u64> budget) {
                          *budget >> 20));
 }
 
-std::optional<Figures> figures() { return look().first; }
+std::optional<Figures> figures() { return look().figures; }
 
 std::optional<std::array<u64, 2>> sampled_streamed_bytes() {
   // Never wait for a placement or refresh the allocator's DXGI budget for a log line.
@@ -227,11 +234,10 @@ std::string texture_drop_status() {
 }
 
 bool may_grow(u64 bytes) {
-  const auto [f, at_look] = look();
-  if (!f) return true;
-  u64 grown = 0;
-  if (const auto b = texheap::bytes()) grown = (*b)[0] > at_look ? (*b)[0] - at_look : 0;
-  return detail::may_grow_to_target(f->used, grown, bytes, effective_target(*f));
+  const Look l = look();
+  if (!l.figures) return true;
+  const Figures f = with_streamed(*l.figures, l.streamed[0]);
+  return detail::may_grow_to_target(f.used, l.placed_since, bytes, effective_target(f));
 }
 
 bool may_place(u64 bytes) {
@@ -255,8 +261,7 @@ bool reserve_geometry(u64 dedicated, u64 bytes) {
   if (live[0] < check.budget) check.budget = live[0];
   if (dedicated < check.budget) check.budget = dedicated;
   // Prefer double counting a recent placement to spending its bytes twice.
-  if (live[1] > check.used) check.used = live[1];
-  return charge_locked(check, bytes);
+  return charge_locked(check, bytes, live[1]);
 }
 
 bool share_pool() {

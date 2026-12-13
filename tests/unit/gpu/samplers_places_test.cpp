@@ -78,3 +78,46 @@ TEST(gpu_samplers_places_lookup_encodes_title_and_unlisted_with_generation) {
   CHECK(sm::detail::places_in(made, {}, run, [&](const sm::Words&) { ++made_now; }).empty());
   CHECK(runs == 2);
 }
+
+TEST(gpu_samplers_failed_prime_keeps_matching_places_local_to_the_run) {
+  const auto names = [](const sm::detail::RunNumber& id) {
+    std::vector<sm::Words> made;
+    int runs = 0, created = 0;
+    const auto run = [&] {
+      ++runs;
+      return id;
+    };
+    const auto unlisted = [&](const sm::Words&) { ++created; };
+    // After a partial prime the driver can have kept the first root. A fresh
+    // lookup table then assigns slot 1 to title[1] by coincidence.
+    const sm::Words asked[] = {sm::kTitle[5], sm::kTitle[1]};
+    const auto first = sm::detail::places_in(made, asked, run, unlisted, {});
+    auto expected = tag({0});
+    put(expected, id.data(), 16);
+    const u32 one = 1;
+    put(expected, &one, 4);
+    put(expected, id.data(), 16);
+    CHECK(first == expected);
+    CHECK(sm::detail::places_in(made, asked, run, unlisted, {}) == first);
+    CHECK(sm::detail::places_in(made, {}, run, unlisted, {}).empty());
+    CHECK(runs == 4 && created == 2);
+    return first;
+  };
+  CHECK(names({11, 22}) != names({33, 44}));
+}
+
+TEST(gpu_samplers_failed_prime_stays_local_even_after_rebuilding_the_title_order) {
+  std::vector<sm::Words> made;
+  int runs = 0;
+  const auto run = [&] {
+    ++runs;
+    return sm::detail::RunNumber{1, 2};
+  };
+  const auto unlisted = [](const sm::Words&) {};
+  const auto first = sm::detail::places_in(made, sm::kTitle, run, unlisted, {});
+  CHECK(made.size() == sm::kTitle.size());
+  CHECK(sm::detail::places_in(made, sm::kTitle, run, unlisted, {}) == first);
+  CHECK(runs == 2 * static_cast<int>(sm::kTitle.size()));
+  CHECK(sm::detail::places_in(made, sm::kTitle, run, unlisted, sm::kTitle) != first);
+  CHECK(runs == 2 * static_cast<int>(sm::kTitle.size()));
+}

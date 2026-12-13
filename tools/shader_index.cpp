@@ -82,6 +82,7 @@ auto digest(const fs::path& overlay) {
   }
   hash.pod(em::loop_limit()).pod(em::shader::view_heap_limit()).pod(em::shader::view_title_limit());
   hash.pod(static_cast<u8>(em::host_uses_wave32())).pod(static_cast<u8>(em::host_vendor()));
+  em::hash_wave_profile(hash, em::host_vendor(), em::host_max_wave());
   for (const auto name : shader::kSwitches) {
     hash.update(name.data(), name.size()).update("=", 1);
     if (const char* v = std::getenv(std::string(name).c_str())) hash.update(v, std::char_traits<char>::length(v));

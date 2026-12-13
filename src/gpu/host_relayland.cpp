@@ -88,7 +88,7 @@ const RelayLandCalls& relay_land_calls() noexcept { return table(); }
 
 void set_relay_land_calls(const RelayLandCalls& calls) noexcept { table() = filled(calls); }
 
-void relay_land(Host& host, std::vector<Late> items, std::optional<RelayFetchList>& fetch) {
+void relay_land(Host& host, std::vector<Late> items, std::optional<RelayFetchList>& fetch, bool fence_removed) {
   const RelayCalls& k = relay_calls();
   const RelayBackCalls& b = relay_back_calls();
   const RelayLandCalls& l = table();
@@ -98,8 +98,8 @@ void relay_land(Host& host, std::vector<Late> items, std::optional<RelayFetchLis
     std::vector<const Flight*> flights;
     for (const Late& item : items)
       if (const Flight* f = std::get_if<Flight>(&item)) flights.push_back(f);
-    if (!flights.empty()) {
-      if (l.device_removed(host)) {
+    if (fence_removed || !flights.empty()) {
+      if (fence_removed || l.device_removed(host)) {
         // A removed device's fences read as reached (vkd3d-proton with its fault report and breadcrumbs off), so
         // these are every flight the line held, the ones the card finished before the fault among them: which one
         // it stood in is not known here, so all are named.
@@ -293,15 +293,13 @@ void card_back(Host& host, const CardPlan& plan, std::array<u64, 2>& submitted,
       k.card_sent(host, queues::kGraphics);
       const std::expected<u64, WinError> value = l.signal(host, submitted, queues::kGraphics);
       if (!value) return std::unexpected(value.error());
-      if (auto r = b.set_event_on_completion(static_cast<ID3D12Fence*>(host.fences[queues::kGraphics]), *value,
-                                             host.event);
-          !r)
-        return std::unexpected(r.error());
+      auto* const fence = static_cast<ID3D12Fence*>(host.fences[queues::kGraphics]);
+      if (auto r = b.set_event_on_completion(fence, *value, host.event); !r) return std::unexpected(r.error());
       const bool was_working = l.working(false);
-      b.wait_card(host.event, "a submission waited for at once");
+      const u32 status = b.wait_card(host.event, "a submission waited for at once");
       l.stood(waiting);
       (void)l.working(was_working);
-      return {};
+      return b.check_fetch_wait(status, fence, *value);
     }();
     if (!ran) {
       k.fail(std::format("what shaders wrote to the card's memory could not be fetched ({})", error_text(ran.error())));

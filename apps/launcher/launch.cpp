@@ -53,7 +53,7 @@ std::vector<OptionKey> option_keys(Flavor flavor) {
   // A graphics pipeline not made at its first draw in play: made by a worker while its draw is left out for a
   // frame or two (LARP_ASYNC_PIPELINES=1, upstream larp #2673, patches/rust/upstream-open/0208), or waited for
   // with the frame held. Both native builds support this. The legacy AMD backend does not.
-  if (!amd) keys.push_back({"pipeline_misses", "worker", {"worker", "wait"}, "pipeline_misses is worker or wait"});
+  if (!amd) keys.push_back({"pipeline_misses", "wait", {"worker", "wait"}, "pipeline_misses is worker or wait"});
   keys.push_back({"stream_budget", "default", {}, "stream_budget is default or a number of MB (as 2000)"});
   if (amd) {
     keys.push_back({"fsr_fg_version", "default", {}, "fsr_fg_version is default or a version (as 3.1)"});

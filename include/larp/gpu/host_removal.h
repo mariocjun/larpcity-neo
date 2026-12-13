@@ -34,6 +34,14 @@ namespace larp::gpu::host {
 // D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT: the render target slots of a thread's own view heap (TARGET_SLOTS).
 inline constexpr u32 kTargetSlots = 8;
 
+// Borrowed command-list identities held by a run. Only the primary list owns its notes.
+struct DredLists {
+  ID3D12CommandList* primary = nullptr;
+  ID3D12CommandList* prelude = nullptr;
+  ID3D12CommandList* copyback = nullptr;
+  ID3D12CommandList* compute_mirror = nullptr;
+};
+
 // What the functions here call outside host_removal.cpp. Unset: the real ones (host_removal_win.cpp).
 struct RemovalCalls {
   // ---- device-removed data (ID3D12DeviceRemovedExtendedData1, the device's cast to it) ----
@@ -49,8 +57,8 @@ struct RemovalCalls {
   std::string (*shadow_near)(u64 va) = nullptr;
   std::string (*near_heaps)(u64 va) = nullptr;
   // ---- a host list's ----
-  // HostList::list (borrowed), its notes (under notes_mu) and its pipelines (under pipelines_mu).
-  ID3D12GraphicsCommandList* (*list_of)(const list::HostList& list) = nullptr;
+  // The command lists held by this run, its notes (under notes_mu) and its pipelines (under pipelines_mu).
+  DredLists (*lists_of)(const list::HostList& list) = nullptr;
   std::vector<list::Note> (*notes_of)(const list::HostList& list) = nullptr;
   std::set<std::string, std::less<>> (*pipelines_of)(const list::HostList& list) = nullptr;
   // ---- the debug layer's queue (ID3D12InfoQueue, Host::messages) ----

@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "localization.h"
 
 #include <windows.h>
 
@@ -175,9 +176,13 @@ Result<void> Canvas::init() {
   if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                  reinterpret_cast<IUnknown**>(&dwrite_))))
     return fail("DirectWrite could not be started");
-  const wchar_t* const text = family_or(dwrite_, L"Segoe UI Variable Text", L"Segoe UI");
-  const wchar_t* const display = family_or(dwrite_, L"Segoe UI Variable Display", L"Segoe UI");
-  const wchar_t* const little = family_or(dwrite_, L"Segoe UI Variable Small", L"Segoe UI");
+  const wchar_t* const text = localization::chinese()
+      ? family_or(dwrite_, L"Microsoft YaHei UI", L"Microsoft YaHei")
+      : family_or(dwrite_, L"Segoe UI Variable Text", L"Segoe UI");
+  const wchar_t* const display = localization::chinese() ? text
+      : family_or(dwrite_, L"Segoe UI Variable Display", L"Segoe UI");
+  const wchar_t* const little = localization::chinese() ? text
+      : family_or(dwrite_, L"Segoe UI Variable Small", L"Segoe UI");
   struct Spec {
     const wchar_t* family;
     float size;
@@ -197,7 +202,8 @@ Result<void> Canvas::init() {
   static_assert(sizeof faces / sizeof faces[0] == static_cast<usize>(Face::Count));
   for (usize i = 0; i < std::size(faces); ++i) {
     if (FAILED(dwrite_->CreateTextFormat(faces[i].family, nullptr, faces[i].weight, DWRITE_FONT_STYLE_NORMAL,
-                                         DWRITE_FONT_STRETCH_NORMAL, faces[i].size, L"en-us", &faces_[i])))
+                                         DWRITE_FONT_STRETCH_NORMAL, faces[i].size,
+                                         localization::chinese() ? L"zh-cn" : L"en-us", &faces_[i])))
       return fail("a font could not be made");
     faces_[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
   }
@@ -400,6 +406,7 @@ float Canvas::place(std::vector<Item>& items, float x, float y, float width) {
 }
 
 void Canvas::layout(View& view, Size size, Input& input) {
+  localization::view(view);
   // The tabs, left to right under the header.
   view.nav_boxes.clear();
   float nx = kPad - 12;

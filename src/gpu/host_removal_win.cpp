@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include "larp/core/log.h"
+#include "larp/gpu/async_lane.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/host_relayland.h"
 #include "larp/gpu/host_report.h"
@@ -60,7 +61,11 @@ RemovalCalls real_removal_calls() noexcept {
   };
   r.shadow_near = &shadow_near;
   r.near_heaps = [](u64 va) { return descriptor::host::near_heaps(va); };
-  r.list_of = [](const list::HostList& l) { return l.list; };
+  r.lists_of = [](const list::HostList& l) {
+    // Read only the lists this run already holds. Never create a side list or query a DRED object.
+    auto* mirror = l.recording ? async_lane::alternate(*l.recording, l.list) : nullptr;
+    return DredLists{l.list, l.prelude_list, l.behind_list, mirror};
+  };
   r.notes_of = [](const list::HostList& l) {
     const std::lock_guard lock(l.notes_mu);
     return l.notes;

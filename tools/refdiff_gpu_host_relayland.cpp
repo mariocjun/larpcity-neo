@@ -62,6 +62,7 @@ u32 g_code = 0x8007'0057;
 u64 g_clock = 1000;
 bool g_failed = false;
 bool g_removed = false;
+u64 g_armed = 0;
 bool g_working = false;
 
 void say(const std::string& line) {
@@ -208,9 +209,14 @@ ho::RelayBackCalls stand_back_calls() {
     const bool failed = bad();
     say(std::format("f{} on {} e{} {}", id(fence), value, id(event), ok_or(failed)));
     if (failed) return std::unexpected(err());
+    g_armed = value;
     return {};
   };
-  b.wait_card = [](void* event, const char* what) { say(std::format("wait_card e{} {}", id(event), what)); };
+  b.completed = [](ID3D12Fence*) { return g_armed; };
+  b.wait_card = [](void* event, const char* what) -> u32 {
+    say(std::format("wait_card e{} {}", id(event), what));
+    return 0;
+  };
   b.read_back_buffer = [](ho::Host&, gp::hostmem::Pool pool, u64 size) -> ID3D12Resource* {
     if (bad()) {
       say(std::format("read_back_buffer {} {} none", pool_name(pool), size));

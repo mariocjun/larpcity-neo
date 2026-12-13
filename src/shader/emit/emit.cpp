@@ -152,10 +152,18 @@ const NoLiveQuads& no_live_quads() {
 
 void set_host_max_wave(u32 lanes) noexcept { g_host_max_wave.store(lanes, std::memory_order_relaxed); }
 
+u32 host_max_wave() noexcept { return g_host_max_wave.load(std::memory_order_relaxed); }
+
+void hash_wave_profile(Blake3& hash, HostVendor vendor, u32 max_wave) noexcept {
+  // The existing wave32 flag is false for both unknown and 64 lanes. The
+  // full-wave retry also depends on the profile with an explicit layout.
+  if (nvidia_wave64(vendor, max_wave)) hash.str("NVIDIA_WAVE64");
+}
+
 bool host_uses_wave32() noexcept {
   // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
   if (detail::lane_pairs) return false;
-  return g_host_max_wave.load(std::memory_order_relaxed) == 32;
+  return host_max_wave() == 32;
 }
 
 // Set by the adapter callback or by the selected offline profile.
@@ -271,7 +279,7 @@ TranslationOptions translation_options() {
   static const auto layout = env("LARP_DXIL_LAYOUT").value_or("");
   static const auto first_lane = env("LARP_HEAP_FIRST_LANE").value_or("");
   const auto vendor = host_vendor();
-  result.sdk_layout = sdk_layout_for(vendor, layout);
+  result.sdk_layout = sdk_layout_for(vendor, layout, host_max_wave());
   result.heap_first_lane = heap_first_lane_for(vendor, first_lane);
   result.convert_half = convert;
   result.supports_f16 = requested.native_f16 && g_host_native_f16.load(std::memory_order_relaxed);

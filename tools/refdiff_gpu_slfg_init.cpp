@@ -1257,6 +1257,8 @@ int gpu_slfg_present_run(int argc, char** argv) {
   const u64 n = std::strtoull(argv[2], nullptr, 10);
   const sl::SlfgCalls before = sl::slfg_calls();
   sl::set_slfg_calls(stand_ins_present());
+  // The reference driver switches generation on at the first tagged present; the layer's settling run is not its.
+  sl::detail::set_settled_run(1);
   g_mix.s = 0x51f6'0002;
   g_said.clear();
   world_p();
@@ -1267,6 +1269,7 @@ int gpu_slfg_present_run(int argc, char** argv) {
     out = std::format("c{}:{}\n", k, g_said);
     std::fwrite(out.data(), 1, out.size(), stdout);
   }
+  sl::detail::set_settled_run(0);
   sl::detail::reset_for_tests();
   sl::set_slfg_calls(before);
   return 0;

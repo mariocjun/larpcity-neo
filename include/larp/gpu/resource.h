@@ -314,6 +314,7 @@ class HostTexture {
   void note_cast_view() noexcept;
   // The host texture's resource flags, as made.
   [[nodiscard]] u32 flags() const noexcept { return flags_; }
+  [[nodiscard]] u32 skin_candidate() const noexcept { return skin_candidate_; }
   // Whether its contents come from title memory (the memory line's).
   [[nodiscard]] bool filled() const noexcept { return filled_; }
   // Whether its contents go up at the title's events.
@@ -331,6 +332,7 @@ class HostTexture {
   std::array<u32, 3> shape_{};
   u64 bytes_ = 0;
   u32 flags_ = 0;
+  u32 skin_candidate_ = 0;
   bool filled_ = false;
   std::atomic<bool> fed_{false};
   std::vector<u32> casts_;
@@ -419,7 +421,7 @@ class TextureHold {
   ~TextureHold();
 
   [[nodiscard]] explicit operator bool() const noexcept { return self_ != nullptr; }
-  // Drop the hold. False if no other reference remained at the drop.
+  // Drop the hold. True only if a reference outside readback setup remained.
   [[nodiscard]] bool release();
 
  private:
@@ -593,8 +595,8 @@ class TextureAtCache {
 // ---- Placed descriptions ----
 
 // `desc` (of a texture of `mips` levels) with its levels from `first` on as
-// the whole texture: width and height halved `first` times (at least 1),
-// `first` fewer levels.
+// the whole texture. Each skipped level halves width, height and volume
+// depth down to 1. Array layers stay in the texture at every level.
 [[nodiscard]] Words placed_desc_from(const Words& desc, u32 first, u32 mips) noexcept;
 // The console layout of plane 0 of a texture with the description `desc`;
 // none for a buffer or a description the layout library does not know.

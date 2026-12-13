@@ -42,10 +42,28 @@ class Doorbell {
   std::atomic<u32> asleep_{0};
 };
 
+// The mixer's nominal 256 frames at 48 kHz are a reference duration. The
+// endpoint buffer size and playback deadlines are outside these services.
+struct OverQuantum {
+  static u64 limit_ticks() noexcept {
+    static const u64 limit = static_cast<u64>((256.0 * 1e9 / 48000.0) / thread::ticks_to_ns(1));
+    return limit;
+  }
+  void add(u64 ticks) noexcept {
+    if (ticks > limit_ticks()) count.fetch_add(1, std::memory_order_relaxed);
+  }
+  [[nodiscard]] u64 take() noexcept { return count.exchange(0, std::memory_order_relaxed); }
+
+ private:
+  std::atomic<u64> count{0};
+};
+
 // Time spent in one kind of call or job since the figures were last taken:
 // how many, their ticks together, and the longest. Written by any thread,
 // taken by whoever reports.
-struct Spent {
+// Keep caller and worker updates on separate cache lines.
+struct alignas(64) Spent {
+  OverQuantum over;
   std::atomic<u64> count{0};
   std::atomic<u64> ticks{0};
   std::atomic<u64> longest{0};
@@ -53,6 +71,7 @@ struct Spent {
   void add(u64 t) noexcept {
     count.fetch_add(1, std::memory_order_relaxed);
     ticks.fetch_add(t, std::memory_order_relaxed);
+    over.add(t);
     u64 seen = longest.load(std::memory_order_relaxed);
     while (t > seen && !longest.compare_exchange_weak(seen, t, std::memory_order_relaxed)) {
     }
@@ -61,6 +80,7 @@ struct Spent {
     u64 count = 0;
     u64 ticks = 0;
     u64 longest = 0;
+    u64 over = 0;
     [[nodiscard]] double ms() const noexcept { return thread::ticks_to_ns(ticks) / 1e6; }
     [[nodiscard]] double longest_us() const noexcept { return thread::ticks_to_ns(longest) / 1e3; }
     [[nodiscard]] double mean_us() const noexcept {
@@ -69,7 +89,7 @@ struct Spent {
   };
   [[nodiscard]] Taken take() noexcept {
     return Taken{count.exchange(0, std::memory_order_relaxed), ticks.exchange(0, std::memory_order_relaxed),
-                 longest.exchange(0, std::memory_order_relaxed)};
+                 longest.exchange(0, std::memory_order_relaxed), over.take()};
   }
 };
 
