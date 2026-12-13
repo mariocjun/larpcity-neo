@@ -59,6 +59,7 @@ inline constexpr std::array<std::string_view, 13> kSwitches = {
     "LARP_SAFE_BDD_RESTRICT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_RELMASK",
 };
 
 namespace emit {
