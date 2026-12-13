@@ -5,10 +5,12 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "check.h"
@@ -16,6 +18,8 @@
 #include "larp/gpu/formats.h"
 #include "larp/gpu/frame.h"
 #include "larp/gpu/mips.h"
+#include "larp/gpu/neo.h"
+#include "larp/gpu/neo_card.h"
 #include "larp/gpu/texevents.h"
 
 using namespace larp;
@@ -450,4 +454,216 @@ TEST(gpu_mips_premises_are_counted) {
   CK(md::wrong(md::kMapped) == 1);
   mp::line(1.0);
   md::reset();
+}
+
+namespace {
+
+struct CapControl {
+  u64 cap = 0;
+  u64 kept = 0;
+};
+CapControl g_cap_ctrl;
+
+void install_capped_host(u64 cap_bytes) {
+  g_cap_ctrl = CapControl{cap_bytes, 0};
+  mp::MipsHooks card;
+  card.cardmem_figures = [](mp::CardFigures* out) {
+    constexpr u64 kTarget = u64{7680} << 20;
+    const u64 over = g_cap_ctrl.kept > g_cap_ctrl.cap ? g_cap_ctrl.kept - g_cap_ctrl.cap : 0;
+    *out = mp::CardFigures{kTarget + over, kTarget, 0};
+    return true;
+  };
+  card.texheap_bytes = [](u64* heaps, u64* taken) {
+    *heaps = u64{64} << 20;
+    *taken = u64{64} << 20;
+    return true;
+  };
+  card.cardmem_kept_dropped = [](u64 bytes) {
+    g_cap_ctrl.kept = g_cap_ctrl.kept > bytes ? g_cap_ctrl.kept - bytes : 0;
+  };
+  mp::set_mips_hooks(card);
+}
+
+void emit_handle_views(const rs::Words& key, u64 handle, u32 count) {
+  std::array<u32, 16> v{};
+  v[0] = key[8];
+  v[1] = 4;
+  v[4] = 0;
+  v[5] = ~u32{0};
+  v[10] = static_cast<u32>(handle);
+  v[11] = static_cast<u32>(handle >> 32);
+  for (u32 i = 0; i < count; ++i) mp::view_of(key, v, 0, false);
+}
+
+// Streams or reuses a named 1-mip texture, emits `views` views, and releases it into Store.
+// Returns true when answered from Store with zero reads (kept-cache hit).
+bool stream_use_and_release(const rs::Words& desc, const rs::Words& key, const std::vector<u8>& bytes,
+                            mp::Content content, u32 views) {
+  mp::Range range;
+  range.texinfo = 0x5000 + content.index;
+  range.desc = desc;
+  range.size = bytes.size();
+  range.content = content;
+  const u64 h = mp::hand_out(range);
+  const bool hit = !mp::wants_reads(h);
+  if (hit) {
+    g_cap_ctrl.kept = mp::kept_bytes();
+    mp::issued(h);
+  } else {
+    read_whole(h, bytes, 0, bytes.size());
+    mp::issued(h);
+  }
+  const std::vector<mp::Op> ops = mp::take();
+  if (ops.empty() || ops.back().into == nullptr) {
+    CK(!ops.empty() && ops.back().into != nullptr);
+    return hit;
+  }
+  if (ops.back().into->texture(tx::Maker::Drain) == nullptr) {
+    CK(ops.back().into->texture(tx::Maker::Drain) != nullptr);
+    return hit;
+  }
+  const std::optional<u64> tex_bytes = ops.back().into->bytes();
+  if (!tex_bytes.has_value()) {
+    CK(tex_bytes.has_value());
+    return hit;
+  }
+  emit_handle_views(key, h, views);
+  frames(3);
+  g_cap_ctrl.kept += *tex_bytes;
+  mp::release(h);
+  CK(mp::kept_bytes() == g_cap_ctrl.kept && mp::kept_bytes() <= g_cap_ctrl.cap);
+  return hit;
+}
+
+struct S3Outcome {
+  bool w_after_scan = false;
+  bool g_after_scan = false;
+  bool w_after_squeeze = false;
+  bool g_after_squeeze = false;
+  bool l_after_squeeze = false;
+};
+
+S3Outcome run_kept_policy_scenario(const char* switch_env, std::vector<std::string>* logs) {
+  S3Outcome out;
+  const auto saved_neo = gpu::neo::neo_calls();
+  if (logs != nullptr) {
+    logs->clear();
+    static std::vector<std::string>* s_logs = nullptr;
+    s_logs = logs;
+    gpu::neo::NeoCalls calls = saved_neo;
+    calls.var = nullptr;
+    calls.say = [](Level, std::string_view, std::string_view text) {
+      if (text.find("LARP_NEO_MIPS_S3FIFO") != std::string_view::npos) s_logs->emplace_back(text);
+    };
+    gpu::neo::set_neo_calls(calls);
+  }
+  const std::string env_line = std::string("LARP_NEO_MIPS_S3FIFO=") + switch_env;
+  CK(_putenv(env_line.c_str()) == 0);
+
+  constexpr u64 kCap2Mib = u64{2} << 20;
+  constexpr u64 kCap1Mib = u64{1} << 20;
+  install_capped_host(kCap2Mib);
+  md::reset();
+  tx::detail::reset();
+
+  const rs::Words small_desc = tex2d(256, 256, 28, 1);  // 256 KiB
+  const rs::Words small_key = rs::placed_desc_key(small_desc);
+  const auto small_layout = rs::placed_layout(small_key);
+  const rs::Words large_desc = tex2d(512, 512, 28, 1);  // 1 MiB
+  const rs::Words large_key = rs::placed_desc_key(large_desc);
+  const auto large_layout = rs::placed_layout(large_key);
+  if (!small_layout || !large_layout) {
+    CK(_putenv("LARP_NEO_MIPS_S3FIFO=") == 0);
+    gpu::neo::set_neo_calls(saved_neo);
+    return out;
+  }
+  const std::vector<u8> small_bytes = pattern(static_cast<usize>(small_layout->size), 5);
+  const std::vector<u8> large_bytes = pattern(static_cast<usize>(large_layout->size), 11);
+
+  const mp::Content kWarm{0x7700, 1};
+  const mp::Content kGhost{0x7700, 2};
+  const mp::Content kLargeCold{0x7700, 3};
+
+  // 1. `kWarm` receives multiple handle views before release (freq > 0);
+  //    `kGhost` receives one initial view (freq == 0).
+  CK(!stream_use_and_release(small_desc, small_key, small_bytes, kWarm, 3));
+  CK(!stream_use_and_release(small_desc, small_key, small_bytes, kGhost, 1));
+
+  // 2. Sweep 10 unique 256 KiB one-hit wonders (2.5 MiB > 2 MiB cap):
+  //    under S3-FIFO, kWarm promotes Small -> Main, while kGhost enters Ghost.
+  u32 scan_idx = 100;
+  for (u32 i = 0; i < 10; ++i) {
+    CK(!stream_use_and_release(small_desc, small_key, small_bytes, mp::Content{0x9900, scan_idx++}, 1));
+  }
+
+  // 3. Re-stream kGhost: under S3-FIFO it hits Ghost and enters Main directly.
+  (void)stream_use_and_release(small_desc, small_key, small_bytes, kGhost, 1);
+
+  // 4. Stream kLargeCold (1 MiB) once, sweep 10 x 256 KiB so kLargeCold enters Ghost,
+  //    re-stream kLargeCold into Main (freq == 0), and touch kWarm & kGhost via Store::find.
+  if (std::string_view(switch_env).find('1') != std::string_view::npos) {
+    CK(stream_use_and_release(small_desc, small_key, small_bytes, kWarm, 1));
+    CK(stream_use_and_release(small_desc, small_key, small_bytes, kGhost, 1));
+  }
+  CK(!stream_use_and_release(large_desc, large_key, large_bytes, kLargeCold, 1));
+  for (u32 i = 0; i < 10; ++i) {
+    CK(!stream_use_and_release(small_desc, small_key, small_bytes, mp::Content{0x9900, scan_idx++}, 1));
+  }
+  CK(!stream_use_and_release(large_desc, large_key, large_bytes, kLargeCold, 1));
+
+  // 5. Sweep a 3 MiB one-hit-wonder road scan (12 x 256 KiB, 1 view each).
+  for (u32 i = 0; i < 12; ++i) {
+    CK(!stream_use_and_release(small_desc, small_key, small_bytes, mp::Content{0x9900, scan_idx++}, 1));
+  }
+
+  out.w_after_scan = stream_use_and_release(small_desc, small_key, small_bytes, kWarm, 1);
+  out.g_after_scan = stream_use_and_release(small_desc, small_key, small_bytes, kGhost, 1);
+
+  // 6. Squeeze kept budget from 2 MiB down to 1 MiB: Main holds kWarm (256 KiB, warm),
+  //    kGhost (256 KiB, warm), and kLargeCold (1 MiB, cold).
+  g_cap_ctrl.cap = kCap1Mib;
+  frames(3);
+  mp::submission();
+  CK(mp::kept_bytes() == g_cap_ctrl.kept && mp::kept_bytes() <= kCap1Mib);
+
+  // Restore 2 MiB cap before probing outcomes so probes do not displace remaining residents.
+  g_cap_ctrl.cap = kCap2Mib;
+  out.l_after_squeeze = stream_use_and_release(large_desc, large_key, large_bytes, kLargeCold, 1);
+  out.w_after_squeeze = stream_use_and_release(small_desc, small_key, small_bytes, kWarm, 1);
+  out.g_after_squeeze = stream_use_and_release(small_desc, small_key, small_bytes, kGhost, 1);
+
+  CK(_putenv("LARP_NEO_MIPS_S3FIFO=") == 0);
+  gpu::neo::set_neo_calls(saved_neo);
+  gpu::neo::card::detail::reset();
+  md::reset();
+  tx::detail::reset();
+  return out;
+}
+
+}  // namespace
+
+TEST(gpu_mips_s3fifo_switch_protects_reused_and_ghost_graduated_mips_from_scan_bursts) {
+  if (!with_host()) return;
+
+  // Baseline oracle (`LARP_NEO_MIPS_S3FIFO=0`): the 3 MiB one-hit-wonder scan flushes
+  // both earlier 256 KiB textures out of the 2 MiB release-order kept map.
+  std::vector<std::string> off_logs;
+  const S3Outcome legacy = run_kept_policy_scenario("0", &off_logs);
+  CK(!legacy.w_after_scan && !legacy.g_after_scan);
+  REQUIRE(off_logs.size() == 1);
+  CK(off_logs[0].find("LARP_NEO_MIPS_S3FIFO") != std::string::npos && off_logs[0].ends_with("on=false"));
+
+  // Runtime ASCII whitespace-trimmed `LARP_NEO_MIPS_S3FIFO=" 1 "` adherence:
+  // - multi-viewed `kWarm` and Ghost-graduated `kGhost` survive the 3 MiB scan burst,
+  // - squeezing Main from 2 MiB to 1 MiB evicts the 1 MiB cold mip while keeping both
+  //   256 KiB warm mips resident.
+  std::vector<std::string> on_logs;
+  const S3Outcome s3 = run_kept_policy_scenario(" 1 ", &on_logs);
+  REQUIRE(on_logs.size() == 1);
+  CK(on_logs[0].find("LARP_NEO_MIPS_S3FIFO") != std::string::npos && on_logs[0].ends_with("on=true"));
+  CK(s3.w_after_scan && s3.g_after_scan);
+  CK(!s3.l_after_squeeze);
+  CK(s3.w_after_squeeze && s3.g_after_squeeze);
+
+  without_host();
 }

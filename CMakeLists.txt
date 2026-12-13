@@ -758,7 +758,7 @@ if(LARP_TESTS)
     tests/unit/gpu/barriers_test.cpp tests/unit/gpu/hudless_test.cpp
     tests/unit/gpu/descriptor_stage_test.cpp tests/unit/gpu/texevents_test.cpp
     tests/unit/gpu/texevents_registry_test.cpp tests/unit/gpu/shadow_test.cpp
-    tests/unit/gpu/mips_test.cpp tests/unit/gpu/regions_test.cpp
+    tests/unit/gpu/mips_test.cpp tests/unit/gpu/s3fifo_test.cpp tests/unit/gpu/regions_test.cpp
     tests/unit/gpu/bufobj_test.cpp tests/unit/gpu/shadow_table_test.cpp
     tests/unit/gpu/shadow_copy_test.cpp tests/unit/gpu/shadow_lookup_test.cpp)
   # larp-gpu: host.rs.

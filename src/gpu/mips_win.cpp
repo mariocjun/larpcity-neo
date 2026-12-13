@@ -20,7 +20,9 @@
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/formats.h"
 #include "larp/gpu/frame.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/neo_card.h"
+#include "larp/gpu/s3fifo.h"
 
 namespace larp::gpu::mips {
 
@@ -130,6 +132,7 @@ struct Name {
   u32 first = 0;
   friend constexpr auto operator<=>(const Name&, const Name&) = default;
 };
+static_assert(std::has_unique_object_representations_v<Name>);
 
 // A change of a handle's level set.
 struct Change {
@@ -198,6 +201,7 @@ struct Record {
   std::map<u32, std::vector<u8>> cpu_slices;
   std::optional<CpuImage> cpu_image;
   std::unique_ptr<Loading> loaded;
+  u8 pending_views = 0;
 };
 
 // A transient buffer: the destination of one read of a handle.
@@ -227,6 +231,9 @@ struct Stored {
   u32 users = 0;
   u64 since = 0;
   u64 bytes = 0;
+  u8 reuse_freq = 0;
+  bool viewed = false;
+  bool graduated = false;
 };
 
 struct Going {
@@ -260,12 +267,36 @@ std::optional<u64> kept_cap() {
   return cap;
 }
 
+// LARP_NEO_MIPS_S3FIFO (off by default): size-aware 2-bit S3-FIFO eviction for
+// kept mip levels in place of the release-order std::map.
+neo::Switch g_s3fifo_on{0};
+std::mutex g_s3fifo_mu;
+
+bool s3fifo_on() {
+  if (const u8 v = g_s3fifo_on.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::lock_guard lock(g_s3fifo_mu);
+  if (const u8 v = g_s3fifo_on.load(std::memory_order_acquire); v != 0) return v == 2;
+  std::optional<std::string> v = neo::var("LARP_NEO_MIPS_S3FIFO");
+  if (!v && neo::neo_calls().var == nullptr) {
+    char value[64];
+    const DWORD n = GetEnvironmentVariableA("LARP_NEO_MIPS_S3FIFO", value, sizeof value);
+    if (n > 0 && n < sizeof value) v.emplace(value, n);
+  }
+  const bool on = neo::asked_on(v ? std::optional<std::string_view>(*v) : std::nullopt);
+  neo::say(Level::Info, kModule,
+           fmt("neo: size-aware 2-bit S3-FIFO eviction for kept mip levels (LARP_NEO_MIPS_S3FIFO, off unless 1) on=%s",
+               on ? "true" : "false"));
+  g_s3fifo_on.store(on ? 2 : 1, std::memory_order_release);
+  return on;
+}
+
 // Every complete mip texture on the card by its name. Under the handles'
 // lock.
 struct Store {
   std::map<Name, Stored> by_name;
   // The kept side, least recently kept first: by when, the name.
   std::map<u64, Name> kept;
+  S3Fifo<Name> s3fifo;
   u64 tick = 0;
   u64 kept_bytes = 0;
   std::deque<Going> going;
@@ -287,7 +318,18 @@ struct Store {
       return nullptr;
     }
     if (s.hosted->unmade()) return nullptr;
-    if (s.users == 0) {
+    if (s3fifo_on()) {
+      if (s.users == 0) {
+        const u8 had = s3fifo.frequency(name).value_or(0);
+        s.graduated = s.graduated || s3fifo.in_main(name);
+        s3fifo.erase(name);
+        kept_bytes = kept_bytes > s.bytes ? kept_bytes - s.bytes : 0;
+        s.reuse_freq = std::min<u8>(static_cast<u8>(had + 1), S3Fifo<Name>::kMaxFreq);
+        s.viewed = false;
+      } else {
+        s.reuse_freq = std::min<u8>(static_cast<u8>(s.reuse_freq + 1), S3Fifo<Name>::kMaxFreq);
+      }
+    } else if (s.users == 0) {
       kept.erase(s.since);
       kept_bytes = kept_bytes > s.bytes ? kept_bytes - s.bytes : 0;
     }
@@ -301,11 +343,31 @@ struct Store {
   bool enter(const Name& name, const Words& key, const std::shared_ptr<Hosted>& hosted) {
     if (const auto it = by_name.find(name); it != by_name.end()) {
       if (it->second.users > 0) return false;
-      kept.erase(it->second.since);
+      if (s3fifo_on()) {
+        s3fifo.erase(name);
+      } else {
+        kept.erase(it->second.since);
+      }
       kept_bytes = kept_bytes > it->second.bytes ? kept_bytes - it->second.bytes : 0;
     }
     by_name[name] = Stored{hosted, key, 1, 0, 0};
     return true;
+  }
+
+  // Records a handle view on `name`; repeated views mark multi-use before release.
+  void note_view(const Name& name) {
+    const auto it = by_name.find(name);
+    if (it == by_name.end()) return;
+    Stored& s = it->second;
+    if (s.users == 0) {
+      (void)s3fifo.touch(name);
+      return;
+    }
+    if (!s.viewed) {
+      s.viewed = true;
+    } else {
+      s.reuse_freq = std::min<u8>(static_cast<u8>(s.reuse_freq + 1), S3Fifo<Name>::kMaxFreq);
+    }
   }
 
   // One user of `name`'s texture `hosted` lets it go. With none left it is
@@ -321,6 +383,21 @@ struct Store {
       by_name.erase(it);
       return;
     }
+    if (s3fifo_on()) {
+      s.bytes = *bytes;
+      const u8 f = s.reuse_freq;
+      s.reuse_freq = 0;
+      s.viewed = false;
+      if (s.graduated) {
+        s3fifo.insert_main(name, *bytes, f);
+      } else {
+        s3fifo.insert_kept(name, *bytes, f);
+        s.graduated = s3fifo.in_main(name);
+      }
+      kept_bytes += *bytes;
+      trim();
+      return;
+    }
     tick += 1;
     s.since = tick;
     s.bytes = *bytes;
@@ -333,7 +410,7 @@ struct Store {
   // heaps have the free space the card's budget asks for. With no budget
   // reported, nothing is kept. The card is queried once a frame.
   void trim() {
-    if (kept.empty()) return;
+    if (kept.empty() && s3fifo.empty()) return;
     const u64 frame = frame::current();
     if (looked == frame) {
       trim_to_limit(frame);
@@ -365,7 +442,9 @@ struct Store {
     if (g_hooks.texheap_bytes == nullptr || !g_hooks.texheap_bytes(&heaps, &taken)) return;
     u64 space = (heaps > taken ? heaps - taken : 0) + gone;
     while (space < asked) {
-      const std::optional<u64> bytes = drop_oldest(frame);
+      const u64 need = asked - space;
+      const u64 target = kept_bytes > need ? kept_bytes - need : 0;
+      const std::optional<u64> bytes = drop_oldest(frame, std::min(limit, target));
       if (!bytes) break;
       space += *bytes;
     }
@@ -373,15 +452,22 @@ struct Store {
 
   void trim_to_limit(u64 frame) {
     while (limit == 0 || kept_bytes > limit)
-      if (!drop_oldest(frame)) break;
+      if (!drop_oldest(frame, limit)) break;
   }
 
-  // The least recently kept texture leaves the store: its bytes, none with
-  // nothing kept.
-  std::optional<u64> drop_oldest(u64 frame) {
-    if (kept.empty()) return std::nullopt;
-    const Name name = kept.begin()->second;
-    kept.erase(kept.begin());
+  // The least recently kept texture (or S3-FIFO's victim) leaves the store:
+  // its bytes, none with nothing kept.
+  std::optional<u64> drop_oldest(u64 frame, u64 target_bytes) {
+    Name name;
+    if (s3fifo_on()) {
+      const std::optional<Name> victim = s3fifo.evict_one(target_bytes);
+      if (!victim) return std::nullopt;
+      name = *victim;
+    } else {
+      if (kept.empty()) return std::nullopt;
+      name = kept.begin()->second;
+      kept.erase(kept.begin());
+    }
     const auto it = by_name.find(name);
     if (it == by_name.end()) return std::nullopt;
     const u64 bytes = it->second.bytes;
@@ -812,6 +898,7 @@ void complete(Store& store, u64 handle, Record& r, Change c) {
     r.shown = Shown{c.first, shape, hosted};
     r.shown_name = c.name;
     r.shown_whole = true;
+    r.pending_views = 0;
     return;
   }
   const tex::Layout& layout = shape->layout;
@@ -875,11 +962,17 @@ void complete(Store& store, u64 handle, Record& r, Change c) {
   }
   exchange(handle, r, c.first, shape, hosted, std::move(ops));
   std::optional<Name> indexed;
-  if (c.name && whole && store.enter(*c.name, r.key, hosted)) indexed = c.name;
+  if (c.name && whole && store.enter(*c.name, r.key, hosted)) {
+    indexed = c.name;
+    if (r.pending_views > 0 && s3fifo_on()) {
+      for (u8 i = 0; i < r.pending_views; ++i) store.note_view(*c.name);
+    }
+  }
   if (r.shown_name && r.shown) store.release(*r.shown_name, r.shown->hosted);
   r.shown = Shown{c.first, shape, hosted};
   r.shown_name = indexed;
   r.shown_whole = whole;
+  r.pending_views = 0;
 }
 
 // Completes `r`'s changes that are complete, oldest first: each only once
@@ -1097,7 +1190,7 @@ Sizes sizes() {
   for (const Slot& slot : m.slots) s.handles += slot.record ? 1 : 0;
   s.buffers = m.buffers.size();
   s.stored = m.store.by_name.size();
-  s.kept = m.store.kept.size();
+  s.kept = m.store.kept.size() + m.store.s3fifo.size();
   return s;
 }
 
@@ -1119,6 +1212,7 @@ void reset() {
   for (auto& w : g_wrong) w.store(0, std::memory_order_relaxed);
   g_said.store(0, std::memory_order_relaxed);
   g_given_up.store(0, std::memory_order_relaxed);
+  g_s3fifo_on.store(0, std::memory_order_relaxed);
   t_notes.clear();
   t_arena_notes.clear();
 }
@@ -1278,8 +1372,9 @@ void view_of(const std::array<u32, 14>& resource, const std::array<u32, 16>& des
   const u32 first = resource::first_mip(desc);
   {
     const std::lock_guard lock(g_mu);
+    Mips& m = mips_locked();
     usize why = 0;
-    const Record* const r = record(mips_locked(), handle, &why);
+    Record* const r = record(m, handle, &why);
     if (r == nullptr) {
       premise(why, [&] { return fmt("a view of %#llx at slot %#llx", ull(handle), ull(slot)); });
     } else {
@@ -1298,6 +1393,13 @@ void view_of(const std::array<u32, 14>& resource, const std::array<u32, 16>& des
           return fmt("a view of handle %#llx from level %u, whose reads have not all landed (shown from %u)", ull(handle),
                      first, r->shown->first);
         });
+      }
+      if (!r->loaded && s3fifo_on()) {
+        if (r->shown_name) {
+          m.store.note_view(*r->shown_name);
+        } else if (r->pending_views < 4) {
+          r->pending_views += 1;
+        }
       }
     }
   }
