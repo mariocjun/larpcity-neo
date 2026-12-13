@@ -17,6 +17,7 @@
 #include "larp/core/prof.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/device.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/perf_flags.h"
 #include "larp/gpu/pix.h"
 #include "larp/gpu/record_priority.h"
@@ -867,12 +868,29 @@ struct RecordThreads {
 };
 
 std::atomic<detail::RecordTiming*> g_record_timing{nullptr};
+neo::Switch g_neo_record_priority{0};
 
 void recording_priority() {
   if (auto* timing = g_record_timing.load(std::memory_order_acquire)) {
     thread_local u64 observed = 0;
     RecordThreads threads;
     timing->recording(threads, observed);
+    return;
+  }
+  if (!neo::opt_in(g_neo_record_priority, "LARP_NEO_RECORD_PRIORITY",
+                   "permanently raise command list recording threads")) {
+    return;
+  }
+  thread_local bool t_checked = false;
+  if (t_checked) return;
+  t_checked = true;
+  const HANDLE thread = GetCurrentThread();
+  const int now = GetThreadPriority(thread);
+  if (now != THREAD_PRIORITY_ERROR_RETURN && now < THREAD_PRIORITY_HIGHEST) {
+    const bool raised = SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) != 0;
+    LARP_LOG(Info, "gpu", "recording threads: a thread that records the title's lists",
+             log_arg("thread", static_cast<u32>(GetCurrentThreadId())), log_arg("priority", now),
+             log_arg("status", raised ? "raised to HIGHEST" : "left as it is"));
   }
 }
 
@@ -2379,6 +2397,7 @@ void reset() noexcept {
     p.waited.clear();
   }
   g_indirect.store(0);
+  g_neo_record_priority.store(0, std::memory_order_relaxed);
 }
 }  // namespace detail
 
