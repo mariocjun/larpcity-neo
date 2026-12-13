@@ -3,16 +3,22 @@
 // the exact text the Rust harness printed (see design/PROGRESS.md row 9).
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
 #include "formats/texture_cases.h"
+#include "larp/core/hash.h"
+#include "larp/core/platform.h"
 #include "larp/formats/texture.h"
 
 using namespace larp;
@@ -423,5 +429,353 @@ TEST(texture_volume_depth_pitch_must_cover_the_last_active_row) {
     u8 mip[1] = {0};
     CHECK(layout.detile(tiled, 1, 0, mip, 1, 0).has_value());
     CHECK(mip[0] == 42);
+  }
+}
+
+namespace larp::tex::detail {
+struct DetileBandsStats {
+  u64 banded_calls = 0;
+  u64 helper_tasks = 0;
+  u64 inline_calls = 0;
+  usize max_active_helpers = 0;
+};
+bool detile_bands_enabled() noexcept;
+void reset_detile_bands_for_tests() noexcept;
+DetileBandsStats detile_bands_stats() noexcept;
+u32 claim_detile_helpers_for_tests(usize want) noexcept;
+void release_detile_helpers_for_tests(u32 mask) noexcept;
+usize active_detile_helpers_for_tests() noexcept;
+Result<void> detile_with_bands(const Layout& layout, std::span<const u8> tiled, u32 mip, u32 slice,
+                               std::span<u8> linear, usize row_pitch, usize depth_pitch, usize max_bands);
+}  // namespace larp::tex::detail
+
+namespace {
+
+void set_detile_bands_env(const char* val) {
+#if defined(_WIN32)
+  _putenv_s("LARP_NEO_DETILE_BANDS", val != nullptr ? val : "");
+#else
+  if (val != nullptr && *val != '\0') {
+    setenv("LARP_NEO_DETILE_BANDS", val, 1);
+  } else {
+    unsetenv("LARP_NEO_DETILE_BANDS");
+  }
+#endif
+  tex::detail::reset_detile_bands_for_tests();
+}
+
+struct DetileBandsEnvGuard {
+  std::string saved;
+  bool had = false;
+
+  DetileBandsEnvGuard() {
+    if (const char* raw = std::getenv("LARP_NEO_DETILE_BANDS")) {
+      saved = raw;
+      had = true;
+    }
+  }
+  ~DetileBandsEnvGuard() { set_detile_bands_env(had ? saved.c_str() : nullptr); }
+};
+
+void fill_prng_bytes(std::span<u8> out, u64 seed) noexcept {
+  u64 s = seed;
+  usize i = 0;
+  for (; i + 8 <= out.size(); i += 8) {
+    const u64 w = mix64(s += 0x9e3779b97f4a7c15ULL);
+    std::memcpy(out.data() + i, &w, 8);
+  }
+  if (i < out.size()) {
+    const u64 w = mix64(s += 0x9e3779b97f4a7c15ULL);
+    std::memcpy(out.data() + i, &w, out.size() - i);
+  }
+}
+
+double percentile_sorted(const std::vector<double>& sorted, double p) noexcept {
+  if (sorted.empty()) return 0.0;
+  const double idx = p * static_cast<double>(sorted.size() - 1);
+  const usize lo = static_cast<usize>(idx);
+  const usize hi = std::min(lo + 1, sorted.size() - 1);
+  const double frac = idx - static_cast<double>(lo);
+  return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+}  // namespace
+
+TEST(texture_detile_bands_switch_adherence) {
+  const DetileBandsEnvGuard guard;
+
+  tex::Desc bc7_1m = desc_of(tex::Dimension::Tex2d, 1024, 1024, 1, 1, 16, tex::Swizzle::k64kbS);
+  bc7_1m.block = 4;
+  const auto made_1m = tex::Layout::make(bc7_1m);
+  REQUIRE(made_1m.has_value());
+  REQUIRE(made_1m->size == (u64{1} << 20));
+
+  std::vector<u8> tiled(static_cast<usize>(made_1m->size));
+  fill_prng_bytes(tiled, 0x51a7c0deULL);
+  std::vector<u8> out_off(tiled.size(), 0);
+  std::vector<u8> out_on(tiled.size(), 0);
+
+  // Default (unset): off, zero helper dispatches.
+  set_detile_bands_env(nullptr);
+  CHECK(!tex::detail::detile_bands_enabled());
+  REQUIRE(made_1m->detile(tiled, 0, 0, out_off, 256 * 16, 0).has_value());
+  const auto st_unset = tex::detail::detile_bands_stats();
+  CHECK(st_unset.banded_calls == 0);
+  CHECK(st_unset.helper_tasks == 0);
+  CHECK(st_unset.inline_calls == 1);
+
+  set_detile_bands_env("0");
+  CHECK(!tex::detail::detile_bands_enabled());
+  set_detile_bands_env(" off ");
+  CHECK(!tex::detail::detile_bands_enabled());
+
+  // Whitespace-trimmed "1" and case-insensitive "on" enable row-band detile.
+  set_detile_bands_env(" 1 ");
+  CHECK(tex::detail::detile_bands_enabled());
+  REQUIRE(made_1m->detile(tiled, 0, 0, out_on, 256 * 16, 0).has_value());
+  const auto st_on = tex::detail::detile_bands_stats();
+  CHECK(st_on.banded_calls == 1);
+  CHECK(st_on.helper_tasks >= 1);
+  CHECK(st_on.inline_calls == 0);
+  CHECK(blake3_256(out_off) == blake3_256(out_on));
+
+  set_detile_bands_env("\tON\r\n");
+  CHECK(tex::detail::detile_bands_enabled());
+
+  // Below the 1 MiB surface floor (512 KiB BC7), detile stays inline even when =1.
+  tex::Desc bc7_512k = desc_of(tex::Dimension::Tex2d, 1024, 512, 1, 1, 16, tex::Swizzle::k64kbS);
+  bc7_512k.block = 4;
+  const auto made_small = tex::Layout::make(bc7_512k);
+  REQUIRE(made_small.has_value());
+  std::vector<u8> small_tiled(static_cast<usize>(made_small->size), 0x3c);
+  std::vector<u8> small_out(small_tiled.size(), 0);
+  tex::detail::reset_detile_bands_for_tests();
+  set_detile_bands_env("1");
+  REQUIRE(made_small->detile(small_tiled, 0, 0, small_out, 256 * 16, 0).has_value());
+  const auto st_small = tex::detail::detile_bands_stats();
+  CHECK(st_small.banded_calls == 0);
+  CHECK(st_small.helper_tasks == 0);
+}
+
+TEST(texture_detile_bands_blake3_parity_all_bpp_and_unaligned) {
+  const DetileBandsEnvGuard guard;
+  using tex::Dimension;
+  using tex::Swizzle;
+
+  struct CaseSpec {
+    Dimension dim;
+    u32 w;
+    u32 h;
+    u32 d;
+    u32 elem_bytes;
+    u32 block;
+    Swizzle swizzle;
+  };
+
+  // Covers all 5 element sizes (8, 16, 32, 64, 128 bpp), block=1 and block=4,
+  // 4 KiB and 64 KiB Standard/Display swizzles (all 4 StripKinds), odd/unaligned
+  // extents, and thick 3D multi-slice surfaces >= 1 MiB.
+  const CaseSpec cases[] = {
+      {Dimension::Tex2d, 1031, 1029, 1, 1, 1, Swizzle::k64kbS},   // 8 bpp Standard, odd
+      {Dimension::Tex2d, 1103, 997, 1, 1, 1, Swizzle::k4kbD},     // 8 bpp Display SingleRow, odd
+      {Dimension::Tex2d, 1027, 523, 1, 2, 1, Swizzle::k64kbS},    // 16 bpp Standard, odd
+      {Dimension::Tex2d, 733, 751, 1, 2, 1, Swizzle::k64kbD},     // 16 bpp Display, odd
+      {Dimension::Tex2d, 517, 521, 1, 4, 1, Swizzle::k64kbS},     // 32 bpp Standard, odd
+      {Dimension::Tex2d, 531, 509, 1, 4, 1, Swizzle::k64kbD},     // 32 bpp Display, odd
+      {Dimension::Tex2d, 515, 263, 1, 8, 1, Swizzle::k64kbS},     // 64 bpp Standard, odd
+      {Dimension::Tex2d, 2053, 1037, 1, 8, 4, Swizzle::k64kbS},   // 64 bpp BC1 (block=4), odd texels
+      {Dimension::Tex2d, 373, 367, 1, 8, 1, Swizzle::k64kbD},     // 64 bpp Display Rows2x16, odd
+      {Dimension::Tex2d, 259, 261, 1, 16, 1, Swizzle::k64kbS},    // 128 bpp Standard, odd
+      {Dimension::Tex2d, 1037, 1029, 1, 16, 4, Swizzle::k64kbS},  // 128 bpp BC7 (block=4), odd texels
+      {Dimension::Tex2d, 1044, 1036, 1, 16, 4, Swizzle::k64kbD},  // 128 bpp BC7 Display Rows2x32, odd blocks
+      {Dimension::Tex3d, 131, 129, 17, 4, 1, Swizzle::k64kbS},    // 32 bpp 3D thick multi-slab, odd X/Y/Z
+  };
+
+  set_detile_bands_env("1");
+  u64 seed = 0x123456789abcdef0ULL;
+  for (const CaseSpec& c : cases) {
+    tex::Desc d = desc_of(c.dim, c.w, c.h, c.d, 1, c.elem_bytes, c.swizzle);
+    d.block = c.block;
+    const auto made = tex::Layout::make(d);
+    REQUIRE(made.has_value());
+    const tex::Layout& l = *made;
+    const tex::Mip& m = l.mips[0];
+
+    // Add unaligned row_pitch padding, slice padding, and trailing sentinel bytes
+    // so BLAKE3 proves both exact texel bytes and zero out-of-band / padding writes.
+    const usize row_pitch = usize{m.width} * c.elem_bytes + 19;
+    const usize depth_pitch = row_pitch * usize{m.height} + 29;
+    const usize total_buf = depth_pitch * usize{m.depth} + 64;
+
+    std::vector<u8> tiled(static_cast<usize>(l.size));
+    fill_prng_bytes(tiled, seed += 0x9e3779b97f4a7c15ULL);
+
+    std::vector<u8> ref_linear(total_buf, 0xa5);
+    REQUIRE(tex::detail::detile_with_bands(l, tiled, 0, 0, ref_linear, row_pitch, depth_pitch, 1).has_value());
+    const auto ref_hash = blake3_256(ref_linear);
+
+    for (const usize bands : {usize{2}, usize{3}, usize{4}}) {
+      std::vector<u8> cand_linear(total_buf, 0xa5);
+      REQUIRE(tex::detail::detile_with_bands(l, tiled, 0, 0, cand_linear, row_pitch, depth_pitch, bands).has_value());
+      CHECK(blake3_256(cand_linear) == ref_hash);
+    }
+
+    // Also exercise Layout::detile directly under LARP_NEO_DETILE_BANDS=1.
+    std::vector<u8> env_linear(total_buf, 0xa5);
+    REQUIRE(l.detile(tiled, 0, 0, env_linear, row_pitch, depth_pitch).has_value());
+    CHECK(blake3_256(env_linear) == ref_hash);
+  }
+}
+
+TEST(texture_detile_bands_concurrency_and_helper_cap) {
+  const DetileBandsEnvGuard guard;
+  set_detile_bands_env("1");
+
+  tex::Desc bc7_4m = desc_of(tex::Dimension::Tex2d, 2048, 2048, 1, 1, 16, tex::Swizzle::k64kbS);
+  bc7_4m.block = 4;
+  const auto made = tex::Layout::make(bc7_4m);
+  REQUIRE(made.has_value());
+  const tex::Layout& l = *made;
+  const usize pitch = usize{l.mips[0].width} * 16;
+
+  std::vector<u8> tiled(static_cast<usize>(l.size));
+  fill_prng_bytes(tiled, 0xc0ffee42ULL);
+
+  std::vector<u8> ref_out(static_cast<usize>(l.size), 0);
+  REQUIRE(tex::detail::detile_with_bands(l, tiled, 0, 0, ref_out, pitch, 0, 1).has_value());
+  const auto ref_hash = blake3_256(ref_out);
+
+  // 1. Deterministic 3-helper budget test: claiming 8 yields at most 3 helpers,
+  // and a contended detile falls back inline cleanly without blocking.
+  const u32 held = tex::detail::claim_detile_helpers_for_tests(8);
+  CHECK(std::popcount(held) == 3);
+  CHECK(tex::detail::active_detile_helpers_for_tests() == 3);
+  CHECK(tex::detail::claim_detile_helpers_for_tests(2) == 0);
+
+  tex::detail::reset_detile_bands_for_tests();
+  set_detile_bands_env("1");
+  std::vector<u8> fallback_out(static_cast<usize>(l.size), 0);
+  REQUIRE(l.detile(tiled, 0, 0, fallback_out, pitch, 0).has_value());
+  CHECK(blake3_256(fallback_out) == ref_hash);
+  const auto st_fb = tex::detail::detile_bands_stats();
+  CHECK(st_fb.banded_calls == 0);
+  CHECK(st_fb.inline_calls == 1);
+
+  tex::detail::release_detile_helpers_for_tests(held);
+  CHECK(tex::detail::active_detile_helpers_for_tests() == 0);
+
+  // 2. Multi-threaded contention: 6 caller threads detiling 4 MiB BC7 surfaces
+  // simultaneously never exceed the 3-helper cap and all match BLAKE3 100%.
+  tex::detail::reset_detile_bands_for_tests();
+  set_detile_bands_env("1");
+  constexpr usize kCallers = 6;
+  std::atomic<u32> ready{0};
+  std::atomic<u32> go{0};
+  std::atomic<u32> bad{0};
+  std::vector<std::thread> callers;
+  callers.reserve(kCallers);
+  for (usize t = 0; t < kCallers; ++t) {
+    callers.emplace_back([&]() {
+      std::vector<u8> local_out(static_cast<usize>(l.size), 0);
+      ready.fetch_add(1u, std::memory_order_acq_rel);
+      while (go.load(std::memory_order_acquire) == 0u) {
+        thread::wait_on(go, 0u, 10);
+      }
+      for (usize iter = 0; iter < 4; ++iter) {
+        const auto res = l.detile(tiled, 0, 0, local_out, pitch, 0);
+        if (!res.has_value() || blake3_256(local_out) != ref_hash) {
+          bad.fetch_add(1u, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kCallers) {
+    thread::wait_on(ready, ready.load(std::memory_order_relaxed), 1);
+  }
+  go.store(1u, std::memory_order_release);
+  thread::wake_all(go);
+  for (std::thread& th : callers) th.join();
+
+  CHECK(bad.load(std::memory_order_relaxed) == 0u);
+  const auto st_mt = tex::detail::detile_bands_stats();
+  CHECK(st_mt.max_active_helpers <= 3);
+  CHECK(st_mt.banded_calls + st_mt.inline_calls == kCallers * 4);
+}
+
+TEST(texture_detile_bands_abba_benchmark) {
+  const DetileBandsEnvGuard guard;
+
+  struct BenchSurface {
+    const char* label;
+    u32 texels;
+    usize expected_bytes;
+  };
+  const BenchSurface surfaces[] = {
+      {"4MiB-BC7-2048x2048", 2048, usize{4} << 20},
+      {"16MiB-BC7-4096x4096", 4096, usize{16} << 20},
+  };
+
+  constexpr usize kRounds = 7;  // 7x ABBA = 14 paired A legs + 14 paired B legs
+  for (const BenchSurface& s : surfaces) {
+    tex::Desc d = desc_of(tex::Dimension::Tex2d, s.texels, s.texels, 1, 1, 16, tex::Swizzle::k64kbS);
+    d.block = 4;
+    const auto made = tex::Layout::make(d);
+    REQUIRE(made.has_value());
+    const tex::Layout& l = *made;
+    REQUIRE(l.size == s.expected_bytes);
+    const usize pitch = usize{l.mips[0].width} * 16;
+
+    std::vector<u8> tiled(s.expected_bytes);
+    fill_prng_bytes(tiled, 0x77aa55cc00ULL ^ s.expected_bytes);
+    std::vector<u8> out_a(s.expected_bytes, 0);
+    std::vector<u8> out_b(s.expected_bytes, 0);
+
+    // Warm up both paths (starts persistent helper threads before timing).
+    set_detile_bands_env("0");
+    REQUIRE(l.detile(tiled, 0, 0, out_a, pitch, 0).has_value());
+    set_detile_bands_env("1");
+    REQUIRE(l.detile(tiled, 0, 0, out_b, pitch, 0).has_value());
+    CHECK(blake3_256(out_a) == blake3_256(out_b));
+
+    std::vector<double> samples_a;
+    std::vector<double> samples_b;
+    samples_a.reserve(kRounds * 2);
+    samples_b.reserve(kRounds * 2);
+
+    const auto measure_leg = [&](usize bands, std::span<u8> out) -> double {
+      const u64 t0 = thread::now_ns();
+      const auto r = tex::detail::detile_with_bands(l, tiled, 0, 0, out, pitch, 0, bands);
+      const u64 t1 = thread::now_ns();
+      CHECK(r.has_value());
+      return static_cast<double>(t1 - t0) / 1000.0;
+    };
+
+    tex::detail::reset_detile_bands_for_tests();
+    for (usize round = 0; round < kRounds; ++round) {
+      samples_a.push_back(measure_leg(1, out_a));
+      samples_b.push_back(measure_leg(4, out_b));
+      samples_b.push_back(measure_leg(4, out_b));
+      samples_a.push_back(measure_leg(1, out_a));
+    }
+    CHECK(blake3_256(out_a) == blake3_256(out_b));
+    const auto st = tex::detail::detile_bands_stats();
+    CHECK(st.banded_calls == kRounds * 2);
+    CHECK(st.helper_tasks > 0);
+
+    std::sort(samples_a.begin(), samples_a.end());
+    std::sort(samples_b.begin(), samples_b.end());
+    const double med_a = percentile_sorted(samples_a, 0.50);
+    const double iqr_a = percentile_sorted(samples_a, 0.75) - percentile_sorted(samples_a, 0.25);
+    const double med_b = percentile_sorted(samples_b, 0.50);
+    const double iqr_b = percentile_sorted(samples_b, 0.75) - percentile_sorted(samples_b, 0.25);
+    const double gib = static_cast<double>(s.expected_bytes) / static_cast<double>(usize{1} << 30);
+    const double gib_s_a = med_a > 0.0 ? (gib / (med_a * 1e-6)) : 0.0;
+    const double gib_s_b = med_b > 0.0 ? (gib / (med_b * 1e-6)) : 0.0;
+    const double speedup = med_b > 0.0 ? (med_a / med_b) : 0.0;
+
+    std::printf(
+        "  [detile-bands 7x ABBA] %s: A(1-band)=%.1f us (IQR %.1f, %.2f GiB/s) vs "
+        "B(4-bands)=%.1f us (IQR %.1f, %.2f GiB/s) -> %.2fx\n",
+        s.label, med_a, iqr_a, gib_s_a, med_b, iqr_b, gib_s_b, speedup);
   }
 }

@@ -10,10 +10,20 @@
 #include "larp/formats/texture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <format>
 #include <limits>
+#include <mutex>
+#include <string_view>
+#include <thread>
 #include <utility>
+
+#include "larp/core/log.h"
+#include "larp/core/platform.h"
+#include "larp/core/switch.h"
 
 namespace larp::tex {
 
@@ -213,6 +223,247 @@ struct SwizzleTable {
   u8 block_log2;
   StripKind strip;
 };
+
+struct DetileBandsStats {
+  u64 banded_calls = 0;
+  u64 helper_tasks = 0;
+  u64 inline_calls = 0;
+  usize max_active_helpers = 0;
+};
+
+[[nodiscard]] bool detile_bands_enabled() noexcept;
+void reset_detile_bands_for_tests() noexcept;
+[[nodiscard]] DetileBandsStats detile_bands_stats() noexcept;
+[[nodiscard]] u32 claim_detile_helpers_for_tests(usize want) noexcept;
+void release_detile_helpers_for_tests(u32 mask) noexcept;
+[[nodiscard]] usize active_detile_helpers_for_tests() noexcept;
+[[nodiscard]] Result<void> detile_with_bands(const Layout& layout, std::span<const u8> tiled, u32 mip, u32 slice,
+                                             std::span<u8> linear, usize row_pitch, usize depth_pitch, usize max_bands);
+
+}  // namespace detail
+
+namespace {
+
+constexpr usize kMaxDetileHelpers = 3;
+constexpr u32 kAllDetileHelpersMask = (u32{1} << kMaxDetileHelpers) - 1u;
+constexpr usize kMaxDetileBands = 1 + kMaxDetileHelpers;
+constexpr usize kParallelMinBytes = usize{1} << 20;   // 1 MiB surface floor
+constexpr usize kMinBytesPerBand = usize{256} << 10;  // 256 KiB floor per band
+
+std::atomic<u8> g_detile_bands_switch{0};  // 0: unread, 1: off, 2: on
+std::mutex g_detile_bands_switch_mu;
+std::atomic<u64> g_banded_calls{0};
+std::atomic<u64> g_helper_tasks{0};
+std::atomic<u64> g_inline_calls{0};
+std::atomic<usize> g_max_active_helpers{0};
+thread_local usize t_max_bands_override = 0;
+
+bool same_ascii_case(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  const auto lower = [](char c) noexcept { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+  for (usize i = 0; i < a.size(); ++i) {
+    if (lower(a[i]) != lower(b[i])) return false;
+  }
+  return true;
+}
+
+void note_active_helpers(u32 free_after) noexcept {
+  const usize active = static_cast<usize>(std::popcount(kAllDetileHelpersMask & ~free_after));
+  usize prev = g_max_active_helpers.load(std::memory_order_relaxed);
+  while (active > prev && !g_max_active_helpers.compare_exchange_weak(prev, active, std::memory_order_relaxed,
+                                                                      std::memory_order_relaxed)) {
+  }
+}
+
+enum SlotState : u32 {
+  kSlotIdle = 0,
+  kSlotWork = 1,
+  kSlotStop = 2,
+};
+
+struct alignas(64) DetileWorkerSlot {
+  std::mutex init_mu;
+  std::atomic<bool> started{false};
+  std::thread worker;
+  std::atomic<u32> state{kSlotIdle};
+  const void* ctx = nullptr;
+  bool (*fn)(const void* ctx, usize band_idx) noexcept = nullptr;
+  usize band_idx = 0;
+  bool ok = false;
+};
+
+class DetilePool {
+ public:
+  DetilePool() noexcept = default;
+  DetilePool(const DetilePool&) = delete;
+  DetilePool& operator=(const DetilePool&) = delete;
+
+  ~DetilePool() {
+    for (DetileWorkerSlot& slot : slots_) {
+      std::lock_guard<std::mutex> lk(slot.init_mu);
+      if (!slot.started.load(std::memory_order_relaxed)) continue;
+      while (slot.state.load(std::memory_order_acquire) == kSlotWork) {
+        thread::wait_on(slot.state, kSlotWork, 50);
+      }
+      slot.state.store(kSlotStop, std::memory_order_release);
+      thread::wake_all(slot.state);
+      if (slot.worker.joinable()) slot.worker.join();
+      slot.started.store(false, std::memory_order_relaxed);
+    }
+  }
+
+  [[nodiscard]] u32 claim(usize want) noexcept {
+    if (want == 0) return 0;
+    u32 avail = free_mask_.load(std::memory_order_relaxed);
+    for (;;) {
+      u32 take = 0;
+      u32 rem = avail;
+      for (usize k = 0; k < want && rem != 0; ++k) {
+        const u32 bit = rem & (~rem + 1u);
+        take |= bit;
+        rem ^= bit;
+      }
+      if (take == 0) return 0;
+      const u32 next = avail & ~take;
+      if (free_mask_.compare_exchange_weak(avail, next, std::memory_order_acquire, std::memory_order_relaxed)) {
+        note_active_helpers(next);
+        return take;
+      }
+    }
+  }
+
+  void release(u32 mask) noexcept {
+    if (mask == 0) return;
+    free_mask_.fetch_or(mask & kAllDetileHelpersMask, std::memory_order_release);
+  }
+
+  [[nodiscard]] u32 free_mask() const noexcept { return free_mask_.load(std::memory_order_acquire); }
+
+  void dispatch(usize slot_idx, const void* ctx, bool (*fn)(const void*, usize) noexcept, usize band_idx) {
+    DetileWorkerSlot& slot = slots_[slot_idx];
+    if (!slot.started.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lk(slot.init_mu);
+      if (!slot.started.load(std::memory_order_relaxed)) {
+        slot.worker = std::thread([this, slot_idx]() noexcept { worker_loop(slot_idx); });
+        slot.started.store(true, std::memory_order_release);
+      }
+    }
+    slot.ctx = ctx;
+    slot.fn = fn;
+    slot.band_idx = band_idx;
+    slot.ok = false;
+    slot.state.store(kSlotWork, std::memory_order_release);
+    thread::wake_one(slot.state);
+  }
+
+  [[nodiscard]] bool wait_all(u32 mask) noexcept {
+    bool all_ok = true;
+    for (u32 m = mask; m != 0; m &= (m - 1u)) {
+      const usize slot_idx = static_cast<usize>(std::countr_zero(m));
+      DetileWorkerSlot& slot = slots_[slot_idx];
+      while (slot.state.load(std::memory_order_acquire) == kSlotWork) {
+        thread::wait_on(slot.state, kSlotWork, 0xFFFF'FFFFu);
+      }
+      all_ok = all_ok && slot.ok;
+    }
+    return all_ok;
+  }
+
+ private:
+  void worker_loop(usize slot_idx) noexcept {
+    thread::set_name("larp detile");
+    DetileWorkerSlot& slot = slots_[slot_idx];
+    for (;;) {
+      u32 st = slot.state.load(std::memory_order_acquire);
+      while (st == kSlotIdle) {
+        thread::wait_on(slot.state, kSlotIdle, 0xFFFF'FFFFu);
+        st = slot.state.load(std::memory_order_acquire);
+      }
+      if (st == kSlotStop) return;
+      slot.ok = slot.fn(slot.ctx, slot.band_idx);
+      slot.ctx = nullptr;
+      slot.fn = nullptr;
+      slot.state.store(kSlotIdle, std::memory_order_release);
+      thread::wake_one(slot.state);
+    }
+  }
+
+  std::atomic<u32> free_mask_{kAllDetileHelpersMask};
+  std::array<DetileWorkerSlot, kMaxDetileHelpers> slots_{};
+};
+
+DetilePool& detile_pool() noexcept {
+  static DetilePool pool;
+  return pool;
+}
+
+usize host_detile_threads() noexcept {
+  static const usize n = std::max<usize>(std::thread::hardware_concurrency(), 1);
+  return n;
+}
+
+}  // namespace
+
+namespace detail {
+
+bool detile_bands_enabled() noexcept {
+  if (const u8 cached = g_detile_bands_switch.load(std::memory_order_acquire); cached != 0) {
+    return cached == 2;
+  }
+  std::lock_guard<std::mutex> lk(g_detile_bands_switch_mu);
+  if (const u8 cached = g_detile_bands_switch.load(std::memory_order_relaxed); cached != 0) {
+    return cached == 2;
+  }
+  const char* const raw = std::getenv("LARP_NEO_DETILE_BANDS");
+  bool on = false;
+  if (raw != nullptr) {
+    const std::string_view v = switches::detail::trimmed(raw);
+    on = (v == "1" || same_ascii_case(v, "on"));
+    if (!v.empty()) {
+      log_text(Level::Info, "larp_formats::texture",
+               std::format("neo: row-band parallel detile (LARP_NEO_DETILE_BANDS, off unless 1) on={}", on));
+    }
+  }
+  g_detile_bands_switch.store(on ? u8{2} : u8{1}, std::memory_order_release);
+  return on;
+}
+
+void reset_detile_bands_for_tests() noexcept {
+  std::lock_guard<std::mutex> lk(g_detile_bands_switch_mu);
+  g_detile_bands_switch.store(0, std::memory_order_release);
+  g_banded_calls.store(0, std::memory_order_relaxed);
+  g_helper_tasks.store(0, std::memory_order_relaxed);
+  g_inline_calls.store(0, std::memory_order_relaxed);
+  g_max_active_helpers.store(0, std::memory_order_relaxed);
+}
+
+DetileBandsStats detile_bands_stats() noexcept {
+  return DetileBandsStats{
+      .banded_calls = g_banded_calls.load(std::memory_order_relaxed),
+      .helper_tasks = g_helper_tasks.load(std::memory_order_relaxed),
+      .inline_calls = g_inline_calls.load(std::memory_order_relaxed),
+      .max_active_helpers = g_max_active_helpers.load(std::memory_order_relaxed),
+  };
+}
+
+u32 claim_detile_helpers_for_tests(usize want) noexcept { return detile_pool().claim(want); }
+
+void release_detile_helpers_for_tests(u32 mask) noexcept { detile_pool().release(mask); }
+
+usize active_detile_helpers_for_tests() noexcept {
+  return static_cast<usize>(std::popcount(kAllDetileHelpersMask & ~detile_pool().free_mask()));
+}
+
+Result<void> detile_with_bands(const Layout& layout, std::span<const u8> tiled, u32 mip, u32 slice,
+                               std::span<u8> linear, usize row_pitch, usize depth_pitch, usize max_bands) {
+  struct OverrideGuard {
+    usize prev;
+    explicit OverrideGuard(usize next) noexcept : prev(t_max_bands_override) { t_max_bands_override = next; }
+    ~OverrideGuard() { t_max_bands_override = prev; }
+  };
+  const OverrideGuard guard(std::max<usize>(max_bands, 1));
+  return layout.detile(tiled, mip, slice, linear, row_pitch, depth_pitch);
+}
 
 }  // namespace detail
 
@@ -927,38 +1178,116 @@ Result<void> Layout::walk(bool to_linear, std::span<const u8> src, std::span<u8>
 
   // One macro-tile at a time, so each block stays in the cache, bounds are
   // checked once per block, and adjacent rows sharing a 64-byte line are
-  // copied together.
+  // copied together. For large detiles (>= 1 MiB across >= 2 macro-tile rows)
+  // when LARP_NEO_DETILE_BANDS=1 (or explicit detile_with_bands), split the
+  // (z, tile_row) units into up to four disjoint linear destination bands.
   const usize bw = block[0];
   const usize bh = block[1];
   const usize blocks_per_row = m.pitch >> block_log2_[0];
   const usize tile_rows = (usize{m.height} + bh - 1) / bh;
   const usize tile_cols = (usize{m.width} + bw - 1) / bw;
-  for (u32 z = 0; z < depth; ++z) {
-    const Split s = split(first + z);
-    const usize base = base_of(s.slice);
-    if (s.z >= table.axes[2].size()) return fail_internal();
-    const usize z_off = table.axes[2][s.z];
-    const usize linear_z = usize{z} * depth_pitch;
-    for (usize by = 0; by < tile_rows; ++by) {
+  const usize units = usize{depth} * tile_rows;
+
+  const auto copy_units = [&](usize u0, usize u1, usize band_start, std::span<u8> band_dst) noexcept -> bool {
+    for (usize u = u0; u < u1; ++u) {
+      const u32 z = static_cast<u32>(u / tile_rows);
+      const usize by = u % tile_rows;
+      const Split s = split(first + z);
+      const usize base = base_of(s.slice);
+      if (s.z >= table.axes[2].size()) return false;
+      const usize z_off = table.axes[2][s.z];
+      const usize linear_z = usize{z} * depth_pitch;
       const usize y0 = by * bh;
       const usize tile_h = std::min(usize{m.height} - y0, bh);
       const usize tile_row_base = base + ((by * blocks_per_row) << block_log2);
+      const usize row_base = (linear_z + y0 * row_pitch) - band_start;
       for (usize bx = 0; bx < tile_cols; ++bx) {
         const usize x0 = bx * bw;
         const usize tile_w = std::min(usize{m.width} - x0, bw);
         const BlockCopy blk{
             .block_start = tile_row_base + (bx << block_log2),
             .block_bytes = block_bytes,
-            .lin_base = linear_z + y0 * row_pitch + x0 * n,
+            .lin_base = row_base + x0 * n,
             .row_pitch = row_pitch,
             .elem_bytes = n,
             .z_off = z_off,
             .table = &table,
         };
-        if (!copy_block(to_linear, src, dst, blk, tile_w, tile_h)) return fail_internal();
+        if (!copy_block(to_linear, src, band_dst, blk, tile_w, tile_h)) return false;
+      }
+    }
+    return true;
+  };
+
+  const bool explicit_bands = (t_max_bands_override != 0);
+  const usize requested_bands =
+      to_linear
+          ? (explicit_bands ? t_max_bands_override : (detail::detile_bands_enabled() ? kMaxDetileBands : usize{1}))
+          : usize{1};
+  const bool eligible = to_linear && *need >= kParallelMinBytes && units >= 2;
+  if (eligible && requested_bands > 1) {
+    const usize cap = explicit_bands ? std::min<usize>({requested_bands, kMaxDetileBands, units})
+                                     : std::min<usize>({requested_bands, kMaxDetileBands, host_detile_threads(),
+                                                        *need / kMinBytesPerBand, units});
+    if (cap >= 2) {
+      DetilePool& pool = detile_pool();
+      const u32 mask = pool.claim(cap - 1);
+      if (mask != 0) {
+        const usize helper_count = static_cast<usize>(std::popcount(mask));
+        const usize bands = 1 + helper_count;
+        g_banded_calls.fetch_add(1, std::memory_order_relaxed);
+        g_helper_tasks.fetch_add(helper_count, std::memory_order_relaxed);
+
+        const auto unit_start = [&](usize u) noexcept -> usize {
+          return (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        };
+
+        struct BandJob {
+          decltype(copy_units)& copy_fn;
+          decltype(unit_start)& start_fn;
+          std::span<u8> full_dst;
+          usize total_need;
+          usize total_units;
+          usize total_bands;
+
+          bool run(usize b) const noexcept {
+            const usize u0 = (b * total_units) / total_bands;
+            const usize u1 = ((b + 1) * total_units) / total_bands;
+            const usize b_start = (u0 == 0) ? usize{0} : start_fn(u0);
+            const usize b_end = (u1 == total_units) ? total_need : start_fn(u1);
+            return copy_fn(u0, u1, b_start, full_dst.subspan(b_start, b_end - b_start));
+          }
+        };
+
+        const BandJob job{
+            .copy_fn = copy_units,
+            .start_fn = unit_start,
+            .full_dst = dst.first(*need),
+            .total_need = *need,
+            .total_units = units,
+            .total_bands = bands,
+        };
+        const auto tramp = [](const void* raw_ctx, usize band_idx) noexcept -> bool {
+          return static_cast<const BandJob*>(raw_ctx)->run(band_idx);
+        };
+
+        usize next_band = 1;
+        for (u32 bits = mask; bits != 0; bits &= (bits - 1u)) {
+          const usize slot_idx = static_cast<usize>(std::countr_zero(bits));
+          pool.dispatch(slot_idx, &job, tramp, next_band++);
+        }
+        const bool band0_ok = job.run(0);
+        const bool helpers_ok = pool.wait_all(mask);
+        pool.release(mask);
+        if (!band0_ok || !helpers_ok) return fail_internal();
+        return {};
       }
     }
   }
+  if (eligible) {
+    g_inline_calls.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (!copy_units(0, units, 0, dst)) return fail_internal();
   return {};
 }
 
