@@ -27,6 +27,7 @@ bool one_of(std::string_view name, std::initializer_list<std::string_view> names
 }  // namespace
 
 V Lower::integer(const ir::Inst& inst, std::string_view name) {
+  trace::record_rule(trace::RuleId::LowerValuInt);
   const usize c = cur_;
   const auto s = [&](usize k) { return src(inst, k); };
   const auto k = [&](u32 x) { return s_.m.i32_const(x); };
@@ -345,6 +346,7 @@ V Lower::integer(const ir::Inst& inst, std::string_view name) {
 }
 
 void Lower::compare(const ir::Inst& inst, std::string_view rest) {
+  trace::record_rule(trace::RuleId::LowerCmp);
   const usize split = rest.rfind('_');
   if (split == std::string_view::npos) fail("a compare");
   const std::string_view op = rest.substr(0, split);

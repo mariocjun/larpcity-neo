@@ -3,6 +3,7 @@
 #include <string_view>
 
 #include "larp/shader/resource.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::counted {
 
@@ -182,6 +183,7 @@ std::optional<u32> Counted::constant(Value v) const {
 }
 
 std::optional<u32> Counted::passes(usize header, const std::function<bool(usize)>& back) const {
+  trace::record_rule(trace::RuleId::P8_WaveAnalysis);
   const auto& blocks = p_->blocks;
   if (header >= blocks.size()) return std::nullopt;
   const ir::Block& h = blocks[header];

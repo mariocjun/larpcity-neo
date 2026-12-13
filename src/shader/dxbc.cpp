@@ -4,6 +4,8 @@
 #include <cstring>
 #include <format>
 
+#include "larp/shader/rule_trace.h"
+
 namespace larp::shader {
 
 std::string ShaderError::message() const {
@@ -46,6 +48,7 @@ std::optional<std::span<const u8>> get(std::span<const u8> data, usize start, us
 }  // namespace
 
 std::expected<Container, ShaderError> Container::parse(std::span<const u8> data) {
+  trace::record_rule(trace::RuleId::P0_Container);
   if (data.size() < kHeaderSize || std::memcmp(data.data(), "DXBC", 4) != 0)
     return std::unexpected(ShaderError::not_dxbc());
   Container c;

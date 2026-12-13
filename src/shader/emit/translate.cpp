@@ -22,6 +22,7 @@
 #include "larp/shader/emit/shader.h"
 #include "larp/shader/emit/sites.h"
 #include "larp/shader/emit/threading.h"
+#include "larp/shader/rule_trace.h"
 #include "larp/shader/spill.h"
 
 namespace larp::shader::emit {
@@ -686,10 +687,12 @@ std::expected<HostShader, ShaderError> translate(std::span<const u8> container) 
 }
 
 std::expected<HostShader, ShaderError> translate_quad_masked(std::span<const u8> container) {
+  trace::record_rule(trace::RuleId::QuadMaskPs);
   return lower::with_quad_mask([&] { return translate(container); });
 }
 
 std::expected<HostShader, ShaderError> quad_mask_ps(std::span<const u8> first) {
+  trace::record_rule(trace::RuleId::QuadMaskPs);
   const auto c = Container::parse(first);
   if (!c) return std::unexpected(c.error());
   std::vector<container::SigElement> outputs;

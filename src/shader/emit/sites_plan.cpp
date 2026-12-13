@@ -13,6 +13,7 @@
 #include "larp/shader/emit/made.h"
 #include "larp/shader/emit/sites.h"
 #include "larp/shader/resource.h"
+#include "larp/shader/rule_trace.h"
 #include "larp/shader/structure.h"
 #include "sites_impl.h"
 
@@ -2351,8 +2352,12 @@ std::expected<Plan, std::string> plan_sites(u64 hash, std::span<const Site> site
 }
 
 std::optional<std::expected<Plan, std::string>> plan(u64 hash, const NativeProgram& native, const Program& p) {
-  for (const Entry& e : table())
-    if (e.hash == hash) return plan_sites(hash, e.sites.span(), native, p);
+  for (const Entry& e : table()) {
+    if (e.hash == hash) {
+      trace::record_rule(trace::RuleId::P7_RayQuerySites);
+      return plan_sites(hash, e.sites.span(), native, p);
+    }
+  }
   return std::nullopt;
 }
 

@@ -487,6 +487,7 @@ V Lower::code_dword(V byte) {
 // A global memory load (`global_load_*`): from the program's constant
 // table, or from a root SRV at the address the title sets.
 void Lower::flat(const ir::Inst& inst, usize b, usize i) {
+  trace::record_rule(trace::RuleId::LowerBuf);
   const gfx10::fields::Flat* f = std::get_if<gfx10::fields::Flat>(&inst.fields);
   if (f == nullptr) panic("unreachable");
   const std::string_view name = inst.name();
@@ -645,6 +646,7 @@ void Lower::section_inst(usize b, usize i, usize start) {
 // (emit/own_bits); where two host waves cannot exchange their halves' ORs it is
 // this host wave's.
 V Lower::shape(const wave::Shape& shape, bool own) {
+  trace::record_rule(trace::RuleId::LowerWave);
   using wave::Op;
   using wave::Shape;
   Op op = Op::AddU;

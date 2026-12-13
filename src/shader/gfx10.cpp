@@ -5,6 +5,8 @@
 #include <cstring>
 #include <map>
 
+#include "larp/shader/rule_trace.h"
+
 namespace larp::shader::gfx10 {
 namespace {
 
@@ -441,6 +443,7 @@ std::expected<std::vector<Instruction>, IsaError> walk_code(std::span<const u8> 
 }  // namespace
 
 std::expected<std::vector<Instruction>, IsaError> decode(std::span<const u8> code) {
+  trace::record_rule(trace::RuleId::P2_Gfx10Decode);
   return walk_code(code, [](const Instruction&, u8, const Flow&) { return false; });
 }
 

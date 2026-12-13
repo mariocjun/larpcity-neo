@@ -8,6 +8,7 @@
 #include <variant>
 
 #include "larp/shader/gfx10_fields.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::io {
 namespace {
@@ -178,6 +179,7 @@ struct Halves {
 }  // namespace
 
 std::expected<Io, ShaderError> raise(const Program& p, const NativeProgram& native) {
+  trace::record_rule(trace::RuleId::P5_ResourceIo);
   // (not ported: the profiler zone)
   const auto unsupported = [](usize offset, Why what) { return std::unexpected(ShaderError::unsupported(offset, what)); };
   std::vector<std::pair<Reg, Input>> loaded;

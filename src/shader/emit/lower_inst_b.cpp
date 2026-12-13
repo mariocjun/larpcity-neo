@@ -79,6 +79,7 @@ std::optional<std::pair<V, V>> Lower::table_cbv(const resource::Source& src, std
 }
 
 void Lower::smem(const ir::Inst& inst, resource::Site site) {
+  trace::record_rule(trace::RuleId::LowerSmem);
   const auto* fields = std::get_if<gfx10::fields::Smem>(&inst.fields);
   if (fields == nullptr) panic("unreachable");
   const std::optional<gfx10::Operand>& data = fields->data;

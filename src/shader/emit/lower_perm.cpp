@@ -27,6 +27,7 @@ Byte byte(u32 pick) {
 // already clears every other bit), sign bytes of one source become one arithmetic shift and
 // a mask (omitted for `0xFFFF_FFFF`), and `0xFF` bytes fold into one constant.
 V Lower::perm_constant(V a, V b, u32 sel) {
+  trace::record_rule(trace::RuleId::LowerValuInt);
   usize c = cur_;
   // (source, left shift in bits, negative right) -> result bit mask
   struct Move {
@@ -121,6 +122,7 @@ V Lower::perm_constant(V a, V b, u32 sel) {
 // 13-15 `0xFF`); a byte above 15 counts as 15. Per result byte: the selector byte, an
 // unsigned minimum (`UMin`), a choice of dword among the four, a shift and a mask.
 V Lower::perm_dynamic(V a, V b, V sv) {
+  trace::record_rule(trace::RuleId::LowerValuInt);
   usize c = cur_;
   auto k = [&](u32 x) { return s_.m.i32_const(x); };
   // The sign bytes: bit 15 then 31 of src1, then of src0.
@@ -178,6 +180,7 @@ V Lower::perm_dynamic(V a, V b, V sv) {
 // `regs[m0]`, or 0 when `M0` names no register of `regs` (`v_movrels_b32`): a tree of selects
 // on `M0`'s bits, `log2(regs.len())` deep, rather than a linear compare-and-select chain.
 V Lower::indexed_read(usize c, V m0, std::vector<V> regs) {
+  trace::record_rule(trace::RuleId::LowerValuInt);
   V zero = s_.m.i32_const(0);
   if (regs.empty()) return zero;
   u32 levels = static_cast<u32>(std::countr_zero(std::bit_ceil(regs.size())));

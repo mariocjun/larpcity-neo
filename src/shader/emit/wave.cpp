@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "larp/shader/resource.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::wave {
 
@@ -613,6 +614,7 @@ std::map<usize, Section> sections(const Program& p, usize block) {
     out.insert_or_assign(i, Section{*end, simulate(std::span(insts).subspan(i + 1, *end - i - 1), wave, *saved)});
     i = *end + 1;
   }
+  if (!out.empty()) trace::record_rule(trace::RuleId::P8_WaveAnalysis);
   return out;
 }
 

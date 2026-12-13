@@ -6,10 +6,12 @@
 #include "larp/formats/deflate.h"
 #include "larp/shader/dxbc.h"
 #include "larp/shader/emit/by_hash.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader {
 
 std::optional<std::vector<u8>> NativeProgram::patched_code() const {
+  trace::record_rule(trace::RuleId::P1_NativeExtract);
   std::vector<u8> out = code;
   if (!emit::by_hash::replace_code(out)) return std::nullopt;
   if (const auto* ps = std::get_if<PsIo>(&io)) {
@@ -294,6 +296,7 @@ std::expected<std::vector<NativeProgram>, ShaderError> programs(Bytes fssm) {
 }  // namespace
 
 std::expected<std::vector<NativeProgram>, ShaderError> native_programs(std::span<const u8> part) {
+  trace::record_rule(trace::RuleId::P1_NativeExtract);
   if (!bytes(part, kXdatOffset, 4) || std::memcmp(part.data() + kXdatOffset, "XDAT", 4) != 0)
     return std::vector<NativeProgram>{};
   LARP_TRY_LET(count, detail::u32_at(part, kXdatOffset + 4));

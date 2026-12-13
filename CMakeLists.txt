@@ -910,6 +910,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/dlssfg_install_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/dlssfg_streamline_test.cpp)
   target_sources(larp_unit PRIVATE tests/unit/gpu/dlssfg_present_test.cpp)
+  target_sources(larp_unit PRIVATE tests/unit/gpu/shader_trace_cache_test.cpp)
   add_test(NAME larp_unit COMMAND larp_unit)
   if(WIN32)
     # gpu::switch_on fills process-global tables: a process of its own per test, never inside larp_unit.

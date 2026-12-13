@@ -38,6 +38,7 @@
 #include "larp/shader/dxbc.h"
 #include "larp/shader/emit/bitcode.h"
 #include "larp/shader/emit/shader.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit {
 namespace {
@@ -440,6 +441,7 @@ std::expected<std::vector<SigElement>, ShaderError> signature(std::span<const u8
 
 std::expected<std::vector<u8>, ShaderError> rect_list_gs(std::span<const u8> vs,
                                                          std::optional<std::span<const u8>> ps) {
+  trace::record_rule(trace::RuleId::RectListGs);
   LARP_TRY_LET(outputs, sig(vs, fourcc::kOsg1));
   std::vector<SigElement> wanted;
   if (ps) {
