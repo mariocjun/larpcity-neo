@@ -1,8 +1,5 @@
-#include "larp/gpu/pager.h"
-
-#include <windows.h>
-
 #include <intrin.h>
+#include <windows.h>
 
 #include <atomic>
 #include <cstdlib>
@@ -16,6 +13,8 @@
 #include "larp/core/log.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/mips.h"
+#include "larp/gpu/neo.h"
+#include "larp/gpu/pager.h"
 #include "larp/gpu/resource.h"
 #include "larp/gpu/texevents.h"
 
@@ -50,6 +49,86 @@ std::atomic<u64> g_frame[kCounts];
 std::atomic<u64> g_breaches{0};
 // Bytes of the arena committed now.
 std::atomic<u64> g_committed{0};
+
+// LARP_NEO_PAGER_PARK switch and lock-free admission / futex parking state.
+neo::Switch g_park_switch{0};
+std::atomic<u8> g_park_said{0};
+std::mutex g_park_switch_mu;
+
+alignas(64) std::atomic<bool> g_arena_opened{false};
+std::atomic<u64> g_free_bytes{0};
+std::atomic<u64> g_budget_free_bytes{0};
+std::atomic<u64> g_known_budget{0};
+alignas(64) std::atomic<u32> g_free_epoch{1};
+alignas(64) std::atomic<u32> g_park_waiters{0};
+std::array<std::atomic<u32>, kSizeClasses> g_fail_epoch{};
+std::array<std::atomic<u8>, kSizeClasses> g_fail_reason{};
+std::atomic<u64> g_fast_refusals{0};
+std::atomic<u64> g_park_waits{0};
+std::atomic<u64> g_park_wakes{0};
+std::atomic<u64> g_wake_broadcasts{0};
+
+constexpr u8 kFailRoom = 0;
+constexpr u8 kFailBudget = 1;
+constexpr u8 kFailSlotBudget = 2;
+
+[[nodiscard]] bool read_park_switch() {
+  if (const u8 v = g_park_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::lock_guard lock(g_park_switch_mu);
+  if (const u8 v = g_park_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::optional<std::string> raw = neo::var("LARP_NEO_PAGER_PARK");
+  const bool on = neo::asked_on(raw ? std::optional<std::string_view>(*raw) : std::nullopt);
+  const u8 state = on ? 2 : 1;
+  if (g_park_said.exchange(state, std::memory_order_acq_rel) != state || neo::neo_calls().say != nullptr) {
+    neo::say(Level::Info, "larp_gpu::neo",
+             std::format("neo: lock-free pager fast-fail admission and bounded 2 ms parking "
+                         "(LARP_NEO_PAGER_PARK, off unless 1) on={}",
+                         on));
+  }
+  g_park_switch.store(state, std::memory_order_release);
+  return on;
+}
+
+[[nodiscard]] bool caller_may_park() noexcept {
+  const auto fn = g_hooks.may_park;
+  return fn == nullptr || fn();
+}
+
+u32 bump_free_epoch() noexcept {
+  u32 e = g_free_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (e == 0) {
+    for (auto& f : g_fail_epoch) f.store(0, std::memory_order_release);
+    u32 zero = 0;
+    if (g_free_epoch.compare_exchange_strong(zero, 1, std::memory_order_acq_rel)) {
+      e = 1;
+    } else {
+      e = g_free_epoch.load(std::memory_order_acquire);
+    }
+  }
+  // Store-Load barrier pairing with g_park_waiters.fetch_add(1, seq_cst) in
+  // waiter threads (Franke/Dekker futex anti-lost-wakeup protocol).
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  return e;
+}
+
+void wake_parked_waiters() noexcept {
+  if (g_park_waiters.load(std::memory_order_seq_cst) > 0) {
+    g_wake_broadcasts.fetch_add(1, std::memory_order_relaxed);
+    ::WakeByAddressAll(&g_free_epoch);
+  }
+}
+
+void park_on_epoch(u32 seen) noexcept {
+  g_park_waiters.fetch_add(1, std::memory_order_seq_cst);
+  if (g_free_epoch.load(std::memory_order_seq_cst) == seen) {
+    g_park_waits.fetch_add(1, std::memory_order_relaxed);
+    (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), kParkTimeoutMs);
+    if (g_free_epoch.load(std::memory_order_acquire) != seen) {
+      g_park_wakes.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  g_park_waiters.fetch_sub(1, std::memory_order_seq_cst);
+}
 
 void add(usize i, u64 n) noexcept { g_frame[i].fetch_add(n, std::memory_order_relaxed); }
 
@@ -92,6 +171,15 @@ const Title& title() {
 u64 read64(usize at) noexcept { return *reinterpret_cast<const volatile u64*>(at); }
 void write64(usize at, u64 v) noexcept { *reinterpret_cast<volatile u64*>(at) = v; }
 
+static_assert(std::atomic_ref<u8>::is_always_lock_free);
+static_assert(std::atomic_ref<u8>::required_alignment == 1);
+
+void write_starved(usize at, u8 v) noexcept {
+  if (at != 0) {
+    std::atomic_ref<u8>(*reinterpret_cast<u8*>(at)).store(v, std::memory_order_relaxed);
+  }
+}
+
 // The title's lock, held while this lives.
 class Locked {
  public:
@@ -104,7 +192,8 @@ class Locked {
   [[nodiscard]] u64 used() const noexcept { return read64(t_.used); }
   void set_used(u64 v) const noexcept { write64(t_.used, v); }
   [[nodiscard]] u64 budget() const noexcept { return read64(t_.budget); }
-  void starve() const noexcept { *reinterpret_cast<volatile u8*>(t_.starved) = 1; }
+  void starve() const noexcept { write_starved(t_.starved, 1); }
+  void unstarve() const noexcept { write_starved(t_.starved, 0); }
   void peak() const noexcept {
     const u64 now = used();
     if (read64(t_.peak) < now) write64(t_.peak, now);
@@ -176,6 +265,13 @@ void decommit_at(usize base, u32 page, u32 count) {
   g_committed.fetch_sub(len, std::memory_order_relaxed);
 }
 
+enum class SlowFail : u8 {
+  None,
+  RoomBuddy,
+  RoomCommit,
+  SlotBudget,
+};
+
 struct State {
   usize base;
   u32 pages;
@@ -194,6 +290,9 @@ struct State {
   // What is handed out, by the allocator's own count: blocks of chunks
   // (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
   u64 counted = 0;
+  // Small pages with at least one free 4 KiB slot (s.used != 0xFFFF).
+  u32 free_small_pages = 0;
+  SlowFail last_fail = SlowFail::None;
 
   State(usize base_, u32 pages_) : base(base_), pages(pages_), buddy(pages_) {}
 
@@ -256,11 +355,13 @@ struct State {
     settle();
     const std::optional<u32> page = buddy.take(order);
     if (!page) {
+      last_fail = SlowFail::RoomBuddy;
       refuse(kRefusedRoom, round64k(bytes));
       return std::nullopt;
     }
     const u32 held = static_cast<u32>(round64k(bytes) / kPage);
     if (!commit(*page, held)) {
+      last_fail = SlowFail::RoomCommit;
       buddy.give(*page, order);
       refuse(kRefusedRoom, round64k(bytes));
       return std::nullopt;
@@ -344,9 +445,12 @@ struct State {
   Smalls::iterator set_small(u32 page, Small s) {
     const auto [it, fresh] = smalls.try_emplace(page, s);
     if (fresh) {
+      if (s.used != 0xFFFF) ++free_small_pages;
       index(page, s, true);
     } else {
       const Small old = it->second;
+      if (old.used != 0xFFFF && s.used == 0xFFFF) --free_small_pages;
+      if (old.used == 0xFFFF && s.used != 0xFFFF) ++free_small_pages;
       it->second = s;
       reindex(page, old, s);
     }
@@ -370,6 +474,7 @@ struct State {
         const u32 slot = first_fit(old.used, n).value_or(0);
         Small s = old;
         s.used = static_cast<u16>(s.used | run_mask(n, slot));
+        if (old.used != 0xFFFF && s.used == 0xFFFF) --free_small_pages;
         entry = s;
         reindex(*found, old, s);
         return address(*found) + usize{slot} * kSlot;
@@ -377,16 +482,19 @@ struct State {
     }
     const u64 asked = u64{n} * kSlot;
     if (t.used() == t.budget()) {
+      last_fail = SlowFail::SlotBudget;
       refuse(kRefusedBudget, asked);
       return std::nullopt;
     }
     settle();
     const std::optional<u32> page = buddy.take(0);
     if (!page) {
+      last_fail = SlowFail::RoomBuddy;
       refuse(kRefusedRoom, asked);
       return std::nullopt;
     }
     if (!commit(*page, 1)) {
+      last_fail = SlowFail::RoomCommit;
       buddy.give(*page, 0);
       refuse(kRefusedRoom, asked);
       return std::nullopt;
@@ -444,10 +552,12 @@ struct State {
     if (g_hooks.rt_released != nullptr) g_hooks.rt_released(at, usize{n} << 12);
     if (s.used != 0) {
       const Small old = entry->second;
+      if (old.used == 0xFFFF && s.used != 0xFFFF) ++free_small_pages;
       entry->second = s;
       reindex(*page, old, s);
       return;
     }
+    if (entry->second.used != 0xFFFF) --free_small_pages;
     index(*page, entry->second, false);
     smalls.erase(entry);
     give(*page, 0, 1);
@@ -461,6 +571,31 @@ struct State {
 
 std::mutex g_state_mu;
 std::optional<State> g_state;
+
+void publish_free_mirrors_locked(u64 used, u64 budget, const State& st) noexcept {
+  const u64 budget_free = budget > used ? budget - used : 0;
+  const u64 arena_bytes = u64{st.pages} * kPage;
+  const u64 arena_uncounted = arena_bytes > st.counted ? arena_bytes - st.counted : 0;
+  const u64 small_headroom = u64{st.free_small_pages} * kPage;
+  const u64 arena_upper =
+      arena_uncounted + small_headroom < arena_uncounted ? ~u64{0} : arena_uncounted + small_headroom;
+  const u64 effective_free = budget_free < arena_upper ? budget_free : arena_upper;
+  g_known_budget.store(budget, std::memory_order_release);
+  g_budget_free_bytes.store(budget_free, std::memory_order_release);
+  g_free_bytes.store(effective_free, std::memory_order_release);
+}
+
+// Reconciles external mutations to the title's budget word in memory under
+// (Locked, g_state_mu). Returns true if the budget rose and waiters should be
+// woken after locks are released.
+[[nodiscard]] bool reconcile_budget_locked(const Locked& t, const State& st) noexcept {
+  const u64 budget_now = t.budget();
+  const u64 prev_budget = g_known_budget.load(std::memory_order_relaxed);
+  if (budget_now == prev_budget) return false;
+  publish_free_mirrors_locked(t.used(), budget_now, st);
+  (void)bump_free_epoch();
+  return budget_now > prev_budget;
+}
 
 // The budget the launch asked for takes the place of the title's, with the
 // category budgets lowered in its ratio. Where the launch asked for none and
@@ -515,6 +650,7 @@ void lower_budget() {
   }
   write64(t.budget, asked);
   g_budget_from.store(from, std::memory_order_relaxed);
+  if (read_park_switch()) (void)bump_free_epoch();
   const auto mb = [&](usize k) {
     std::string out;
     for (usize i = 0; i < kCategories; ++i) {
@@ -537,6 +673,74 @@ u64 field(const u8* map, usize i, usize f) noexcept {
   return v;
 }
 void set_field(u8* map, usize i, usize f, u64 v) noexcept { std::memcpy(map + 16 + 24 * i + 8 * f, &v, 8); }
+
+u64 estimate_map_total(const u8* map, usize count) noexcept {
+  u32 slot_bytes = 0;
+  u64 block_bytes = 0;
+  for (usize i = 0; i < count; ++i) {
+    const u64 s = field(map, i, 2);
+    if (s + 4095 < 0x10000)
+      slot_bytes += static_cast<u32>((s + 4095) & 0xF000);
+    else
+      block_bytes += round64k(s);
+  }
+  return block_bytes + u64{(slot_bytes + 0xFFFF) & 0xFFFF'0000u};
+}
+
+struct FastFailVerdict {
+  bool failed = false;
+  u8 reason = kFailRoom;
+  u64 bytes = 0;
+};
+
+[[nodiscard]] FastFailVerdict classify_fast_fail(const u8* map, usize virtuals, usize count, u64 total,
+                                                 u32 seen) noexcept {
+  if (total > g_budget_free_bytes.load(std::memory_order_acquire)) {
+    return {true, kFailBudget, total};
+  }
+  const auto chunk_asked_bytes = [](u64 s) noexcept -> u64 {
+    return s < kBig ? u64{slots_for(s)} * kSlot : round64k(s);
+  };
+  if (total > g_free_bytes.load(std::memory_order_acquire)) {
+    return {true, kFailRoom, chunk_asked_bytes(field(map, 0, 2))};
+  }
+  if (seen == 0) return {};
+  const u64 s0 = field(map, 0, 2);
+  const usize cls0 = chunk_size_class(s0, 0 >= virtuals);
+  if (g_fail_epoch[cls0].load(std::memory_order_acquire) == seen) {
+    return {true, g_fail_reason[cls0].load(std::memory_order_relaxed), chunk_asked_bytes(s0)};
+  }
+  for (usize i = 1; i < count; ++i) {
+    const u64 si = field(map, i, 2);
+    if (si < kBig) continue;
+    const usize clsi = chunk_size_class(si, i >= virtuals);
+    if (g_fail_epoch[clsi].load(std::memory_order_acquire) == seen) {
+      return {true, kFailRoom, round64k(si)};
+    }
+  }
+  return {};
+}
+
+void starve_fast() noexcept {
+  if (g_installed.load(std::memory_order_acquire)) {
+    write_starved(g_title.starved, 1);
+  }
+}
+
+void note_fast_refusal(const FastFailVerdict& v) noexcept {
+  g_fast_refusals.fetch_add(1, std::memory_order_relaxed);
+  if (v.reason == kFailBudget) {
+    starve_fast();
+    refuse(kRefusedBudget, v.bytes);
+  } else if (v.reason == kFailSlotBudget) {
+    starve_fast();
+    refuse(kRefusedBudget, v.bytes);
+    add(kRefusedMaps, 1);
+  } else {
+    refuse(kRefusedRoom, v.bytes);
+    add(kRefusedMaps, 1);
+  }
+}
 
 // The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
 // (the title's release of a map with a page count): the 64 KiB pages past
@@ -687,6 +891,22 @@ std::pair<u64, usize> counted_resting() {
 u64 breaches() noexcept { return g_breaches.load(std::memory_order_relaxed); }
 u64 committed_bytes() noexcept { return g_committed.load(std::memory_order_relaxed); }
 
+bool park_enabled() { return read_park_switch(); }
+u64 free_bytes_mirror() noexcept { return g_free_bytes.load(std::memory_order_acquire); }
+u32 free_epoch() noexcept { return g_free_epoch.load(std::memory_order_acquire); }
+u32 fail_epoch(usize cls) noexcept {
+  return cls < kSizeClasses ? g_fail_epoch[cls].load(std::memory_order_acquire) : 0;
+}
+u32 park_waiters() noexcept { return g_park_waiters.load(std::memory_order_acquire); }
+ParkStats park_stats() noexcept {
+  return {
+      .fast_refusals = g_fast_refusals.load(std::memory_order_relaxed),
+      .park_waits = g_park_waits.load(std::memory_order_relaxed),
+      .park_wakes = g_park_wakes.load(std::memory_order_relaxed),
+      .wake_broadcasts = g_wake_broadcasts.load(std::memory_order_relaxed),
+  };
+}
+
 void reset() {
   {
     const std::lock_guard guard(g_state_mu);
@@ -708,6 +928,25 @@ void reset() {
   for (auto& c : g_frame) c.store(0, std::memory_order_relaxed);
   g_breaches.store(0, std::memory_order_relaxed);
   g_committed.store(0, std::memory_order_relaxed);
+  g_park_switch.store(0, std::memory_order_release);
+  g_arena_opened.store(false, std::memory_order_release);
+  g_free_bytes.store(0, std::memory_order_release);
+  g_budget_free_bytes.store(0, std::memory_order_release);
+  g_known_budget.store(0, std::memory_order_release);
+  for (usize i = 0; i < kSizeClasses; ++i) {
+    g_fail_epoch[i].store(0, std::memory_order_release);
+    g_fail_reason[i].store(kFailRoom, std::memory_order_relaxed);
+  }
+  g_fast_refusals.store(0, std::memory_order_relaxed);
+  g_park_waits.store(0, std::memory_order_relaxed);
+  g_park_wakes.store(0, std::memory_order_relaxed);
+  g_wake_broadcasts.store(0, std::memory_order_relaxed);
+  if (g_park_waiters.load(std::memory_order_acquire) > 0) {
+    (void)bump_free_epoch();
+    wake_parked_waiters();
+  } else {
+    g_free_epoch.store(1, std::memory_order_release);
+  }
 }
 
 }  // namespace detail
@@ -738,6 +977,7 @@ void install(const Title& where, bool (*in_flight)(usize, usize), std::optional<
 }
 
 void open(usize base, usize len) {
+  (void)read_park_switch();
   const u32 pages = static_cast<u32>(len / kPage);
   g_reserved.store(len, std::memory_order_relaxed);
   g_arena[0].store(base, std::memory_order_relaxed);
@@ -747,6 +987,19 @@ void open(usize base, usize len) {
     g_state.emplace(base, pages);
   }
   lower_budget();
+  {
+    const std::lock_guard guard(g_state_mu);
+    if (g_state) {
+      const bool installed = g_installed.load(std::memory_order_acquire);
+      const u64 used = installed && g_title.used != 0 ? read64(g_title.used) : 0;
+      const u64 budget = installed && g_title.budget != 0 ? read64(g_title.budget) : 0;
+      publish_free_mirrors_locked(used, budget, *g_state);
+      for (auto& f : g_fail_epoch) f.store(0, std::memory_order_release);
+      g_arena_opened.store(true, std::memory_order_release);
+      (void)bump_free_epoch();
+    }
+  }
+  wake_parked_waiters();
   if (log_cap() >= Level::Debug)
     log_text(Level::Debug, kModule,
              std::format("streamed memory: the layer's allocator serves the pager's hand-outs from this arena (both "
@@ -763,119 +1016,286 @@ void not_reserved(usize len) {
 }
 
 bool alloc_map(u8* map) {
-  const Locked t;
+  if (!read_park_switch()) {
+    const Locked t;
+    const usize virtuals = map[0], physicals = map[1];
+    const usize count = virtuals + physicals;
+    const auto size = [&](usize i) { return field(map, i, 2); };
+    // The title's estimate before any hand-out: blocks by their 64 KiB, the
+    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64 KiB
+    // pages they would fill together.
+    const u64 total = estimate_map_total(map, count);
+    if (t.used() + total > t.budget()) {
+      t.starve();
+      refuse(kRefusedBudget, total);
+      return false;
+    }
+    const std::lock_guard guard(g_state_mu);
+    if (!g_state) {
+      breach("a resource map's hand-out before the arena was opened; it is refused");
+      return false;
+    }
+    State& st = *g_state;
+    usize done = 0;
+    for (usize i = 0; i < count; ++i) {
+      const u64 s = size(i);
+      const bool gpu = i >= virtuals;
+      const std::optional<usize> at =
+          s < kBig ? st.slots(t, slots_for(s), gpu) : st.block(round64k(s), gpu ? Kind::Gpu : Kind::Cpu);
+      if (!at) break;
+      set_field(map, i, 1, *at);
+      done += 1;
+    }
+    if (done < count) {
+      // What was handed out goes back, the last first; the title's count keeps
+      // only what its small pages did.
+      for (usize i = done; i-- > 0;) {
+        const u64 s = size(i);
+        const usize at = static_cast<usize>(field(map, i, 1));
+        if (s < kBig)
+          st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+        else
+          (void)st.unblock(at, round64k(s), i >= virtuals ? Kind::Gpu : Kind::Cpu, "a refused map's hand-out back");
+      }
+      add(kRefusedMaps, 1);
+      return false;
+    }
+    for (usize i = 0; i < count; ++i) {
+      const u64 s = size(i);
+      const bool gpu = i >= virtuals;
+      if (s >= kBig) {
+        t.set_used(t.used() + round64k(s));
+        add(gpu ? kBlocksGpu : kBlocksCpu, 1);
+      } else {
+        add(gpu ? kSlotsGpu : kSlotsCpu, 1);
+      }
+    }
+    t.peak();
+    // The title's map takes its first chunk's address as its base (whatever
+    // +24 holds when the map is empty).
+    std::memcpy(map + 8, map + 24, 8);
+    return true;
+  }
+
+  // LARP_NEO_PAGER_PARK=1: compute total from caller-owned map before taking
+  // any lock and check lock-free admission mirrors first.
   const usize virtuals = map[0], physicals = map[1];
   const usize count = virtuals + physicals;
   const auto size = [&](usize i) { return field(map, i, 2); };
-  // The title's estimate before any hand-out: blocks by their 64 KiB, the
-  // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64 KiB
-  // pages they would fill together.
-  u32 slot_bytes = 0;
-  u64 block_bytes = 0;
-  for (usize i = 0; i < count; ++i) {
-    const u64 s = size(i);
-    if (s + 4095 < 0x10000)
-      slot_bytes += static_cast<u32>((s + 4095) & 0xF000);
-    else
-      block_bytes += round64k(s);
-  }
-  const u64 total = block_bytes + u64{(slot_bytes + 0xFFFF) & 0xFFFF'0000u};
-  if (t.used() + total > t.budget()) {
-    t.starve();
-    refuse(kRefusedBudget, total);
-    return false;
-  }
-  const std::lock_guard guard(g_state_mu);
-  if (!g_state) {
-    breach("a resource map's hand-out before the arena was opened; it is refused");
-    return false;
-  }
-  State& st = *g_state;
-  usize done = 0;
-  for (usize i = 0; i < count; ++i) {
-    const u64 s = size(i);
-    const bool gpu = i >= virtuals;
-    const std::optional<usize> at =
-        s < kBig ? st.slots(t, slots_for(s), gpu) : st.block(round64k(s), gpu ? Kind::Gpu : Kind::Cpu);
-    if (!at) break;
-    set_field(map, i, 1, *at);
-    done += 1;
-  }
-  if (done < count) {
-    // What was handed out goes back, the last first; the title's count keeps
-    // only what its small pages did.
-    for (usize i = done; i-- > 0;) {
-      const u64 s = size(i);
-      const usize at = static_cast<usize>(field(map, i, 1));
-      if (s < kBig)
-        st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
-      else
-        (void)st.unblock(at, round64k(s), i >= virtuals ? Kind::Gpu : Kind::Cpu, "a refused map's hand-out back");
+  const u64 total = estimate_map_total(map, count);
+
+  if (count > 0 && g_installed.load(std::memory_order_acquire) && g_arena_opened.load(std::memory_order_acquire)) {
+    const auto live_budget = []() noexcept -> u64 { return g_title.budget != 0 ? read64(g_title.budget) : 0; };
+    if (live_budget() == g_known_budget.load(std::memory_order_acquire)) {
+      u32 seen = g_free_epoch.load(std::memory_order_acquire);
+      const FastFailVerdict initial = classify_fast_fail(map, virtuals, count, total, seen);
+      if (initial.failed) {
+        if (!caller_may_park()) {
+          note_fast_refusal(initial);
+          return false;
+        }
+        for (u32 attempt = 0; attempt < 4; ++attempt) {
+          if (live_budget() != g_known_budget.load(std::memory_order_acquire)) break;
+          g_park_waiters.fetch_add(1, std::memory_order_seq_cst);
+          const u32 recheck_epoch = g_free_epoch.load(std::memory_order_seq_cst);
+          const FastFailVerdict recheck =
+              (recheck_epoch == seen && live_budget() == g_known_budget.load(std::memory_order_acquire))
+                  ? classify_fast_fail(map, virtuals, count, total, seen)
+                  : FastFailVerdict{};
+          if (recheck.failed) {
+            note_fast_refusal(recheck);
+            g_park_waits.fetch_add(1, std::memory_order_relaxed);
+            (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), kParkTimeoutMs);
+            if (g_free_epoch.load(std::memory_order_acquire) != seen) {
+              g_park_wakes.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_park_waiters.fetch_sub(1, std::memory_order_seq_cst);
+            return false;
+          }
+          g_park_waiters.fetch_sub(1, std::memory_order_seq_cst);
+          seen = recheck_epoch;
+          if (!classify_fast_fail(map, virtuals, count, total, seen).failed) break;
+        }
+        if (live_budget() == g_known_budget.load(std::memory_order_acquire)) {
+          const FastFailVerdict final_check = classify_fast_fail(map, virtuals, count, total, seen);
+          if (final_check.failed) {
+            note_fast_refusal(final_check);
+            return false;
+          }
+        }
+      }
     }
-    add(kRefusedMaps, 1);
-    return false;
   }
-  for (usize i = 0; i < count; ++i) {
-    const u64 s = size(i);
-    const bool gpu = i >= virtuals;
-    if (s >= kBig) {
-      t.set_used(t.used() + round64k(s));
-      add(gpu ? kBlocksGpu : kBlocksCpu, 1);
+
+  u32 slow_fail_seen = 0;
+  bool slow_should_park = false;
+  bool woke_budget_rise = false;
+  bool allocated = false;
+  {
+    const Locked t;
+    const std::lock_guard guard(g_state_mu);
+    if (!g_state) {
+      if (t.used() + total > t.budget()) {
+        t.starve();
+        refuse(kRefusedBudget, total);
+      } else {
+        breach("a resource map's hand-out before the arena was opened; it is refused");
+      }
+      return false;
+    }
+    State& st = *g_state;
+    woke_budget_rise = reconcile_budget_locked(t, st);
+    const u64 used_before = t.used();
+    const u64 budget_now = t.budget();
+    if (used_before + total > budget_now) {
+      t.starve();
+      refuse(kRefusedBudget, total);
+      publish_free_mirrors_locked(used_before, budget_now, st);
+      slow_fail_seen = g_free_epoch.load(std::memory_order_acquire);
+      slow_should_park = caller_may_park();
     } else {
-      add(gpu ? kSlotsGpu : kSlotsCpu, 1);
+      usize done = 0;
+      st.last_fail = SlowFail::None;
+      for (usize i = 0; i < count; ++i) {
+        const u64 s = size(i);
+        const bool gpu = i >= virtuals;
+        const std::optional<usize> at =
+            s < kBig ? st.slots(t, slots_for(s), gpu) : st.block(round64k(s), gpu ? Kind::Gpu : Kind::Cpu);
+        if (!at) break;
+        set_field(map, i, 1, *at);
+        done += 1;
+      }
+      if (done < count) {
+        const SlowFail first_fail = done == 0 ? st.last_fail : SlowFail::None;
+        for (usize i = done; i-- > 0;) {
+          const u64 s = size(i);
+          const usize at = static_cast<usize>(field(map, i, 1));
+          if (s < kBig)
+            st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+          else
+            (void)st.unblock(at, round64k(s), i >= virtuals ? Kind::Gpu : Kind::Cpu, "a refused map's hand-out back");
+        }
+        add(kRefusedMaps, 1);
+        const u64 used_after = t.used();
+        if (first_fail == SlowFail::SlotBudget || (budget_now > 0 && used_after >= starve_high_watermark(budget_now))) {
+          t.starve();
+        }
+        publish_free_mirrors_locked(used_after, budget_now, st);
+        slow_fail_seen = g_free_epoch.load(std::memory_order_acquire);
+        if (done == 0 && count >= 1) {
+          const u64 s0 = size(0);
+          const usize cls0 = chunk_size_class(s0, 0 >= virtuals);
+          if (first_fail == SlowFail::SlotBudget) {
+            g_fail_reason[cls0].store(kFailSlotBudget, std::memory_order_relaxed);
+            g_fail_epoch[cls0].store(slow_fail_seen, std::memory_order_release);
+          } else if (first_fail == SlowFail::RoomBuddy && st.resting.empty()) {
+            g_fail_reason[cls0].store(kFailRoom, std::memory_order_relaxed);
+            g_fail_epoch[cls0].store(slow_fail_seen, std::memory_order_release);
+          }
+        }
+        slow_should_park = caller_may_park();
+      } else {
+        for (usize i = 0; i < count; ++i) {
+          const u64 s = size(i);
+          const bool gpu = i >= virtuals;
+          if (s >= kBig) {
+            t.set_used(t.used() + round64k(s));
+            add(gpu ? kBlocksGpu : kBlocksCpu, 1);
+          } else {
+            add(gpu ? kSlotsGpu : kSlotsCpu, 1);
+          }
+        }
+        t.peak();
+        const u64 used_after = t.used();
+        if (budget_now > 0 && used_after >= starve_high_watermark(budget_now)) {
+          t.starve();
+        }
+        publish_free_mirrors_locked(used_after, budget_now, st);
+        std::memcpy(map + 8, map + 24, 8);
+        allocated = true;
+      }
     }
   }
-  t.peak();
-  // The title's map takes its first chunk's address as its base (whatever
-  // +24 holds when the map is empty).
-  std::memcpy(map + 8, map + 24, 8);
-  return true;
+  if (woke_budget_rise) {
+    wake_parked_waiters();
+  }
+  if (allocated) return true;
+  if (slow_should_park) {
+    park_on_epoch(slow_fail_seen);
+  }
+  return false;
 }
 
 void free_map(u8* map) {
-  const Locked t;
-  usize virtuals = map[0];
-  const usize physicals = map[1];
-  u16 kept;
-  std::memcpy(&kept, map + 2, 2);
-  const std::lock_guard guard(g_state_mu);
-  if (!g_state) {
-    breach("a resource map's release before the arena was opened; nothing is given back");
-    return;
-  }
-  State& st = *g_state;
-  // The first physical chunk, as the header says.
-  const usize first_physical = virtuals;
-  if (kept != 0 && virtuals != 0) {
-    const usize i = virtuals - 1;
-    trim(st, t, static_cast<usize>(field(map, i, 1)), field(map, i, 2), kept);
-    virtuals -= 1;
-  } else if (kept != 0) {
-    breach("a map with a page count and no virtual chunk; the count is not read");
-  }
-  if (kept != 0 && physicals != 0)
-    breach(std::format("a map with a page count and {} physical chunks: the title's release walks its chunks from the "
-                       "first to one before the last, as here",
-                       physicals));
-  for (usize i = 0; i < virtuals + physicals; ++i) {
-    const usize at = static_cast<usize>(field(map, i, 1));
-    const u64 size = field(map, i, 2);
-    const bool gpu = i >= first_physical;
-    if (size < kBig) {
-      st.unslot(t, at, slots_for(size), "a map's small chunk");
-      add(gpu ? kFreedSlotsGpu : kFreedSlotsCpu, 1);
-      continue;
+  const bool park = read_park_switch();
+  bool should_wake = false;
+  {
+    const Locked t;
+    usize virtuals = map[0];
+    const usize physicals = map[1];
+    u16 kept;
+    std::memcpy(&kept, map + 2, 2);
+    const std::lock_guard guard(g_state_mu);
+    if (!g_state) {
+      breach("a resource map's release before the arena was opened; nothing is given back");
+      return;
     }
-    const u64 bytes = round64k(size);
-    if (!st.unblock(at, bytes, gpu ? Kind::Gpu : Kind::Cpu, "a map's chunk")) continue;
-    t.set_used(t.used() - bytes);
-    add(gpu ? kFreedGpu : kFreedCpu, 1);
-    if (gpu) texevents::unmapped(at, static_cast<usize>(bytes));
+    State& st = *g_state;
+    // The first physical chunk, as the header says.
+    const usize first_physical = virtuals;
+    if (kept != 0 && virtuals != 0) {
+      const usize i = virtuals - 1;
+      trim(st, t, static_cast<usize>(field(map, i, 1)), field(map, i, 2), kept);
+      virtuals -= 1;
+    } else if (kept != 0) {
+      breach("a map with a page count and no virtual chunk; the count is not read");
+    }
+    if (kept != 0 && physicals != 0)
+      breach(
+          std::format("a map with a page count and {} physical chunks: the title's release walks its chunks from "
+                      "the first to one before the last, as here",
+                      physicals));
+    for (usize i = 0; i < virtuals + physicals; ++i) {
+      const usize at = static_cast<usize>(field(map, i, 1));
+      const u64 size = field(map, i, 2);
+      const bool gpu = i >= first_physical;
+      if (size < kBig) {
+        st.unslot(t, at, slots_for(size), "a map's small chunk");
+        add(gpu ? kFreedSlotsGpu : kFreedSlotsCpu, 1);
+        continue;
+      }
+      const u64 bytes = round64k(size);
+      if (!st.unblock(at, bytes, gpu ? Kind::Gpu : Kind::Cpu, "a map's chunk")) continue;
+      t.set_used(t.used() - bytes);
+      add(gpu ? kFreedGpu : kFreedCpu, 1);
+      if (gpu) texevents::unmapped(at, static_cast<usize>(bytes));
+    }
+    if (park) {
+      const u64 used_now = t.used();
+      const u64 budget_now = t.budget();
+      if (budget_now > 0) {
+        if (used_now <= starve_low_watermark(budget_now)) {
+          t.unstarve();
+        } else if (used_now >= starve_high_watermark(budget_now)) {
+          t.starve();
+        }
+      }
+      publish_free_mirrors_locked(used_now, budget_now, st);
+      (void)bump_free_epoch();
+      should_wake = true;
+    }
+  }
+  if (should_wake) {
+    wake_parked_waiters();
   }
 }
 
 void line(f64 frames) {
   if (g_arena[1].load(std::memory_order_relaxed) == 0) return;
+  if (read_park_switch()) {
+    (void)bump_free_epoch();
+    wake_parked_waiters();
+  }
   const std::array<u64, kCounts> n = take_counts();
   std::array<f64, kCounts> c{};
   for (usize i = 0; i < kCounts; ++i) c[i] = static_cast<f64>(n[i]) / frames;

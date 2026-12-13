@@ -3,14 +3,27 @@
 // stand-in for the title's lock and counters.
 #include <windows.h>
 
+// Compiler intrinsics and standard headers.
+#include <intrin.h>
+
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/mips.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/pager.h"
 #include "larp/gpu/resource.h"
 
@@ -506,4 +519,776 @@ TEST(gpu_pager_lowers_the_titles_budgets_for_the_launch_or_a_small_card) {
   }
   gpu::resource::set_resource_hooks(resource_before);
   gpu::mips::set_mips_hooks(mips_before);
+}
+
+namespace {
+
+// Compile-time verification of pager admission and watermark constants
+// (static_assert avoids MSVC C4127 in CHECK(...)).
+static_assert(pd::kParkTimeoutMs == 2);
+static_assert(pd::kSizeClasses == 53);
+static_assert(pd::starve_high_watermark(0) == 0);
+static_assert(pd::starve_low_watermark(0) == 0);
+static_assert(pd::starve_high_watermark(100 * kPage) == 85 * kPage);
+static_assert(pd::starve_low_watermark(100 * kPage) == 75 * kPage);
+static_assert(pd::starve_high_watermark(~u64{0}) > pd::starve_low_watermark(~u64{0}));
+static_assert(pd::chunk_size_class(0, false) == 0);
+static_assert(pd::chunk_size_class(4096, false) == 0);
+static_assert(pd::chunk_size_class(61441, false) == 15);
+static_assert(pd::chunk_size_class(0, true) == 16);
+static_assert(pd::chunk_size_class(61441, true) == 31);
+static_assert(pd::chunk_size_class(61442, false) == 32);
+static_assert(pd::chunk_size_class(2 * kPage, true) == 33);
+static_assert(pd::chunk_size_class(4 * kPage, false) == 34);
+
+struct ScopedParkEnv {
+  explicit ScopedParkEnv(const char* value) { _putenv_s("LARP_NEO_PAGER_PARK", value != nullptr ? value : ""); }
+  ~ScopedParkEnv() {
+    _putenv_s("LARP_NEO_PAGER_PARK", "");
+    pd::reset();
+  }
+  ScopedParkEnv(const ScopedParkEnv&) = delete;
+  ScopedParkEnv& operator=(const ScopedParkEnv&) = delete;
+};
+
+// Thread-safe stand-in for the title's pager lock and counters for concurrent
+// stress and 7x ABBA tests.
+struct ConcurrentTitle {
+  SRWLOCK srw = SRWLOCK_INIT;
+  std::atomic<u64> lock_acquisitions{0};
+  u64 used = 0;
+  u64 budget = 0;
+  u64 peak = 0;
+  u8 starved = 0;
+  u64 categories[10] = {};
+};
+ConcurrentTitle g_mt_title;
+
+void __stdcall mt_take_lock(usize lock) {
+  g_mt_title.lock_acquisitions.fetch_add(1, std::memory_order_relaxed);
+  AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(lock));
+}
+void __stdcall mt_give_lock(usize lock) { ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(lock)); }
+
+pg::Title mt_where() {
+  pg::Title t;
+  t.lock = reinterpret_cast<usize>(&g_mt_title.srw);
+  t.lock_fn = reinterpret_cast<usize>(&mt_take_lock);
+  t.unlock_fn = reinterpret_cast<usize>(&mt_give_lock);
+  t.used = reinterpret_cast<usize>(&g_mt_title.used);
+  t.budget = reinterpret_cast<usize>(&g_mt_title.budget);
+  t.starved = reinterpret_cast<usize>(&g_mt_title.starved);
+  t.peak = reinterpret_cast<usize>(&g_mt_title.peak);
+  t.categories = reinterpret_cast<usize>(&g_mt_title.categories[0]);
+  return t;
+}
+
+struct MtArena {
+  usize base = 0;
+  usize len = 0;
+  pg::PagerHooks before;
+  MtArena(u32 pages, u64 budget, bool (*may_park_fn)() noexcept = nullptr) {
+    before = pg::pager_hooks();
+    pd::reset();
+    g_mt_title.srw = SRWLOCK_INIT;
+    g_mt_title.lock_acquisitions.store(0, std::memory_order_relaxed);
+    g_mt_title.used = 0;
+    g_mt_title.budget = budget;
+    g_mt_title.peak = 0;
+    g_mt_title.starved = 0;
+    std::memset(g_mt_title.categories, 0, sizeof g_mt_title.categories);
+    len = usize{pages} * kPage;
+    base = reinterpret_cast<usize>(VirtualAlloc(nullptr, len, MEM_RESERVE, PAGE_NOACCESS));
+    pg::PagerHooks hooks;
+    hooks.may_park = may_park_fn;
+    pg::set_pager_hooks(hooks);
+    pg::install(mt_where(), nullptr, std::nullopt);
+    if (base != 0) pg::open(base, len);
+  }
+  ~MtArena() {
+    if (base != 0) VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+    pd::reset();
+    pg::set_pager_hooks(before);
+  }
+};
+
+struct SplitMix64 {
+  u64 s;
+  u64 next() noexcept {
+    u64 z = (s += 0x9e37'79b9'7f4a'7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58'476d'1ce4'e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d0'49bb'1331'11ebull;
+    return z ^ (z >> 31);
+  }
+  u32 below(u32 n) noexcept { return static_cast<u32>(next() % n); }
+};
+
+struct TraceSnap {
+  std::vector<u64> outcomes;
+  u64 used = 0;
+  u64 peak = 0;
+  u64 committed = 0;
+  u64 counted = 0;
+  usize resting = 0;
+  u64 breaches = 0;
+  u64 fast_refusals = 0;
+};
+
+TraceSnap run_differential_trace(const char* env_val) {
+  ScopedParkEnv env(env_val);
+  Arena a(24, 16 * kPage);
+  pg::PagerHooks hooks = pg::pager_hooks();
+  hooks.may_park = []() noexcept { return false; };
+  pg::set_pager_hooks(hooks);
+
+  SplitMix64 rng{0x51f0'2026'1213ull};
+  std::vector<Map> live;
+  TraceSnap snap;
+  for (u32 step = 0; step < 300; ++step) {
+    if ((step % 17) == 0) {
+      g_busy[0] = a.base + usize{rng.below(12)} * kPage;
+      g_busy[1] = g_busy[0] + kPage;
+    } else if ((step % 9) == 0) {
+      g_busy[0] = g_busy[1] = 0;
+    }
+    if ((step % 31) == 0) {
+      g_title.budget = u64{4 + rng.below(24)} * kPage;
+    }
+    const bool do_alloc = live.empty() || (live.size() < 18 && rng.below(10) < 7);
+    if (do_alloc) {
+      const u8 v_cnt = static_cast<u8>(rng.below(3));
+      const u8 p_cnt = static_cast<u8>(v_cnt == 0 ? (1 + rng.below(2)) : rng.below(3));
+      Map m(0, 0, {});
+      m.bytes[0] = v_cnt;
+      m.bytes[1] = p_cnt;
+      const usize total_chunks = usize{v_cnt} + p_cnt;
+      for (usize i = 0; i < total_chunks; ++i) {
+        u64 sz = 0;
+        switch (rng.below(6)) {
+          case 0:
+            sz = 0;
+            break;
+          case 1:
+            sz = u64{1 + rng.below(16)} * 4096 - rng.below(128);
+            break;
+          case 2:
+            sz = 61440 + rng.below(4);
+            break;
+          case 3:
+            sz = kPage * u64{1 + rng.below(4)};
+            break;
+          case 4:
+            sz = kPage * u64{1 + rng.below(6)} - rng.below(4096);
+            break;
+          default:
+            sz = rng.below(3 * kPage);
+            break;
+        }
+        std::memcpy(m.bytes + 16 + 24 * i + 16, &sz, 8);
+      }
+      const bool ok = pg::alloc_map(m.bytes);
+      snap.outcomes.push_back(ok ? 1 : 0);
+      if (ok) {
+        for (usize i = 0; i < total_chunks; ++i) {
+          snap.outcomes.push_back(m.at(i) - a.base);
+        }
+        live.push_back(m);
+      }
+    } else {
+      const usize idx = rng.below(static_cast<u32>(live.size()));
+      Map m = live[idx];
+      live[idx] = live.back();
+      live.pop_back();
+      pg::free_map(m.bytes);
+      snap.outcomes.push_back(0xF000ull + live.size());
+    }
+  }
+  const auto [counted, resting] = pd::counted_resting();
+  snap.used = g_title.used;
+  snap.peak = g_title.peak;
+  snap.committed = pd::committed_bytes();
+  snap.counted = counted;
+  snap.resting = resting;
+  snap.breaches = pd::breaches();
+  snap.fast_refusals = pd::park_stats().fast_refusals;
+  for (Map& m : live) pg::free_map(m.bytes);
+  return snap;
+}
+
+template <class T>
+T quantile_sorted(const std::vector<T>& sorted, f64 q) {
+  if (sorted.empty()) return T{};
+  const f64 pos = q * static_cast<f64>(sorted.size() - 1);
+  const usize idx = static_cast<usize>(pos + 0.5);
+  return sorted[idx < sorted.size() ? idx : sorted.size() - 1];
+}
+
+struct SummaryStats {
+  f64 median = 0.0;
+  f64 iqr = 0.0;
+};
+
+SummaryStats summarize_f64(std::vector<f64> v) {
+  if (v.empty()) return {};
+  std::sort(v.begin(), v.end());
+  const usize n = v.size();
+  const f64 med = (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+  const f64 q1 = quantile_sorted(v, 0.25);
+  const f64 q3 = quantile_sorted(v, 0.75);
+  return {med, q3 - q1};
+}
+
+}  // namespace
+
+TEST(gpu_pager_park_legacy_zero_parity_and_differential_oracle) {
+  // (a) Switch parsing when unset or non-truthy keeps legacy =0 behavior and
+  // logs switch state once at startup.
+  static std::vector<std::string> said_lines;
+  static std::string fake_env;
+  static bool fake_env_set = false;
+  const gpu::neo::NeoCalls saved_neo = gpu::neo::neo_calls();
+  gpu::neo::set_neo_calls(gpu::neo::NeoCalls{
+      .var = [](std::string_view name) -> std::optional<std::string> {
+        if (name == "LARP_NEO_PAGER_PARK" && fake_env_set) return fake_env;
+        return std::nullopt;
+      },
+      .say = [](Level, std::string_view, std::string_view text) { said_lines.emplace_back(text); },
+  });
+
+  for (const char* off_val : {"0", " off ", "false", "yes", "2", ""}) {
+    said_lines.clear();
+    fake_env = off_val;
+    fake_env_set = true;
+    Arena a(256, 100 * kPage);
+    REQUIRE(a.base != 0);
+    CHECK(!pd::park_enabled());
+    CHECK(said_lines.size() == 1);
+    if (!said_lines.empty()) {
+      CHECK(said_lines[0].find("LARP_NEO_PAGER_PARK") != std::string::npos);
+      CHECK(said_lines[0].find("on=false") != std::string::npos);
+    }
+    // Under =0: 85% usage does NOT raise starved; budget refusal takes Locked
+    // every call; freeing down to 0% does NOT clear starved.
+    Map m85(1, 0, {85 * kPage});
+    CHECK(pg::alloc_map(m85.bytes));
+    CHECK(g_title.starved == 0);
+    const int locks_before = g_title.locks;
+    Map over(1, 0, {16 * kPage});
+    for (int i = 0; i < 8; ++i) CHECK(!pg::alloc_map(over.bytes));
+    CHECK(g_title.locks == locks_before + 8);
+    CHECK(g_title.starved == 1);
+    CHECK(pd::park_stats().fast_refusals == 0 && pd::park_stats().park_waits == 0);
+    pg::free_map(m85.bytes);
+    CHECK(g_title.used == 0 && g_title.starved == 1);
+  }
+  gpu::neo::set_neo_calls(saved_neo);
+
+  // Differential oracle: 300 randomized multi-chunk / slot / block / resting
+  // steps must produce 100% identical allocation decisions and addresses under
+  // =0 and =1 (non-parking), while =1 exercises fast_refusals > 0.
+  const TraceSnap baseline = run_differential_trace("0");
+  const TraceSnap candidate = run_differential_trace("1");
+  CHECK(baseline.outcomes == candidate.outcomes);
+  CHECK(baseline.used == candidate.used && baseline.peak == candidate.peak);
+  CHECK(baseline.committed == candidate.committed && baseline.counted == candidate.counted);
+  CHECK(baseline.resting == candidate.resting);
+  CHECK(baseline.breaches == 0 && candidate.breaches == 0);
+  CHECK(baseline.fast_refusals == 0 && candidate.fast_refusals > 0);
+}
+
+TEST(gpu_pager_park_runtime_whitespace_switch_hysteresis_and_size_classes) {
+  // (b) Runtime ASCII whitespace-trimmed LARP_NEO_PAGER_PARK=" 1 " and "\ton\n"
+  // adherence, single startup log, 85%/75% starve hysteresis, and per-class
+  // g_fail_epoch isolation.
+  {
+    ScopedParkEnv env("\t on \r\n");
+    Arena a(8, 8 * kPage);
+    REQUIRE(a.base != 0);
+    CHECK(pd::park_enabled());
+  }
+
+  ScopedParkEnv env(" 1 ");
+  Arena a(256, 100 * kPage);
+  REQUIRE(a.base != 0);
+  CHECK(pd::park_enabled());
+  CHECK(pd::free_epoch() >= 1);
+  CHECK(pd::free_bytes_mirror() == 100 * kPage);
+
+  // 84% -> starved stays 0; 85% -> starved raised to 1.
+  Map m75(1, 0, {75 * kPage});
+  Map m9(1, 0, {9 * kPage});
+  Map m1(1, 0, {1 * kPage});
+  CHECK(pg::alloc_map(m75.bytes));
+  CHECK(pg::alloc_map(m9.bytes));
+  CHECK(g_title.used == 84 * kPage && g_title.starved == 0);
+  CHECK(pg::alloc_map(m1.bytes));
+  CHECK(g_title.used == 85 * kPage && g_title.starved == 1);
+
+  // Freeing to 84% stays starved (hysteresis band 75%..85%); freeing to 75%
+  // clears starved back to 0.
+  const u32 epoch_before_free = pd::free_epoch();
+  pg::free_map(m1.bytes);
+  CHECK(g_title.used == 84 * kPage && g_title.starved == 1);
+  CHECK(pd::free_epoch() == epoch_before_free + 1);
+  pg::free_map(m9.bytes);
+  CHECK(g_title.used == 75 * kPage && g_title.starved == 0);
+  CHECK(pd::free_bytes_mirror() == 25 * kPage);
+
+  // Fast-fail budget refusal at 75% usage: takes ZERO title locks, raises
+  // starved, increments fast_refusals and bounded 2 ms park_waits.
+  const int locks_before = g_title.locks;
+  Map over(1, 0, {26 * kPage});
+  CHECK(!pg::alloc_map(over.bytes));
+  CHECK(g_title.locks == locks_before);
+  CHECK(g_title.starved == 1);
+  const pd::ParkStats st1 = pd::park_stats();
+  CHECK(st1.fast_refusals == 1 && st1.park_waits == 1 && pd::park_waiters() == 0);
+  pg::free_map(m75.bytes);
+  CHECK(g_title.used == 0 && g_title.starved == 0);
+
+  // Per-size-class g_fail_epoch isolation under arena fragmentation:
+  // Reserve an 8-page arena with 8-page budget, pin odd pages [1, 3, 5, 7] so
+  // 4 pages remain free as four disjoint 1-page blocks [0, 2, 4, 6].
+  Arena frag(8, 8 * kPage);
+  REQUIRE(frag.base != 0);
+  Map p[8] = {
+      Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}),
+      Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}),
+  };
+  for (int i = 0; i < 8; ++i) CHECK(pg::alloc_map(p[i].bytes));
+  for (int i = 0; i < 8; i += 2) pg::free_map(p[i].bytes);
+  CHECK(pd::free_bytes_mirror() == 4 * kPage);
+
+  // First 2-page request enters slow path, fails buddy.take(1), records
+  // fail_epoch for order-1 blocks, and parks 2 ms.
+  const usize cls_two = pd::chunk_size_class(2 * kPage, false);
+  const usize cls_one = pd::chunk_size_class(kPage, false);
+  const int locks_frag0 = g_title.locks;
+  Map two(1, 0, {2 * kPage});
+  CHECK(!pg::alloc_map(two.bytes));
+  CHECK(g_title.locks == locks_frag0 + 1);
+  CHECK(pd::fail_epoch(cls_two) == pd::free_epoch());
+  CHECK(pd::fail_epoch(cls_one) != pd::free_epoch());
+
+  // Second 2-page request fast-fails lock-free via g_fail_epoch[cls_two].
+  CHECK(!pg::alloc_map(two.bytes));
+  CHECK(g_title.locks == locks_frag0 + 1);
+
+  // A 1-page request (cls_one) is NOT blocked by cls_two and succeeds at once!
+  Map one(1, 0, {kPage});
+  CHECK(pg::alloc_map(one.bytes) && one.at(0) == frag.base);
+  pg::free_map(one.bytes);
+
+  // Freeing odd page 1 coalesces [0, 1], bumps free_epoch, and unblocks `two`.
+  pg::free_map(p[1].bytes);
+  CHECK(pg::alloc_map(two.bytes) && two.at(0) == frag.base);
+  pg::free_map(two.bytes);
+  for (const int odd : {3, 5, 7}) pg::free_map(p[odd].bytes);
+  CHECK(g_title.used == 0 && pd::breaches() == 0);
+}
+
+TEST(gpu_pager_park_same_buddy_order_budget_and_room_bytes_regression) {
+  // Regression for same-buddy-order block sizes (3 * kPage and 4 * kPage share
+  // order = 2, cls = 34):
+  // 1) Lowering g_title.budget in-image to 3 * kPage and refusing a 4 * kPage
+  //    request on the slow path must NOT poison cls = 34 against an immediate
+  //    3 * kPage request that fits both budget and arena.
+  ScopedParkEnv env("1");
+  {
+    Arena a(8, 8 * kPage);
+    REQUIRE(a.base != 0);
+    g_title.budget = 3 * kPage;
+    (void)pd::take_counts();
+
+    Map four(1, 0, {4 * kPage});
+    CHECK(!pg::alloc_map(four.bytes));
+    CHECK(pd::fail_epoch(pd::chunk_size_class(4 * kPage, false)) == 0);
+
+    Map three(1, 0, {3 * kPage});
+    CHECK(pg::alloc_map(three.bytes));
+    CHECK(g_title.used == 3 * kPage);
+
+    // Now that 3 * kPage is in use, budget_free == 0, so a subsequent 4 * kPage
+    // request fast-fails lock-free via total > g_budget_free_bytes.
+    const int locks_before = g_title.locks;
+    CHECK(!pg::alloc_map(four.bytes));
+    CHECK(g_title.locks == locks_before);
+
+    const auto c = pd::take_counts();
+    CHECK(c[pd::kRefusedBudget] == 2 && c[pd::kRefusedBudgetBytes] == 8 * kPage);
+    pg::free_map(three.bytes);
+    CHECK(g_title.used == 0 && pd::breaches() == 0);
+  }
+
+  // 2) When cls = 34 fails on RoomBuddy (fragmented 8-page arena with four
+  //    disjoint 1-page free blocks and 4 * kPage budget headroom), a 3 * kPage
+  //    slow-path refusal followed by a 4 * kPage fast-path refusal must sum
+  //    3 * kPage + 4 * kPage = 7 * kPage in kRefusedRoomBytes (not stale 3 + 3).
+  {
+    Arena frag(8, 8 * kPage);
+    REQUIRE(frag.base != 0);
+    Map p[8] = {
+        Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}),
+        Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}), Map(1, 0, {kPage}),
+    };
+    for (int i = 0; i < 8; ++i) CHECK(pg::alloc_map(p[i].bytes));
+    for (int i = 0; i < 8; i += 2) pg::free_map(p[i].bytes);
+    (void)pd::take_counts();
+
+    Map three(1, 0, {3 * kPage});
+    Map four(1, 0, {4 * kPage});
+    const int locks0 = g_title.locks;
+    CHECK(!pg::alloc_map(three.bytes));
+    CHECK(g_title.locks == locks0 + 1);
+    CHECK(!pg::alloc_map(four.bytes));
+    CHECK(g_title.locks == locks0 + 1);
+
+    const auto c = pd::take_counts();
+    CHECK(c[pd::kRefusedRoom] == 2);
+    CHECK(c[pd::kRefusedRoomBytes] == 3 * kPage + 4 * kPage);
+    CHECK(c[pd::kRefusedMaps] == 2);
+
+    for (const int odd : {1, 3, 5, 7}) pg::free_map(p[odd].bytes);
+    CHECK(g_title.used == 0 && pd::breaches() == 0);
+  }
+}
+
+TEST(gpu_pager_park_non_parking_render_thread_never_sleeps) {
+  // (c) may_park() == false (render/recording/mixer thread) still fast-fails
+  // lock-free in O(1) without ever sleeping in WaitOnAddress.
+  ScopedParkEnv env(" 1 ");
+  Arena a(4, 4 * kPage);
+  REQUIRE(a.base != 0);
+  pg::PagerHooks hooks = pg::pager_hooks();
+  hooks.may_park = []() noexcept { return false; };
+  pg::set_pager_hooks(hooks);
+
+  Map full(1, 0, {4 * kPage});
+  CHECK(pg::alloc_map(full.bytes));
+  const int locks_saturated = g_title.locks;
+  Map ask(1, 0, {kPage});
+
+  const auto t0 = std::chrono::steady_clock::now();
+  for (u32 i = 0; i < 20'000; ++i) {
+    CHECK(!pg::alloc_map(ask.bytes));
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  const pd::ParkStats stats = pd::park_stats();
+  CHECK(stats.fast_refusals == 20'000);
+  CHECK(stats.park_waits == 0 && stats.park_wakes == 0);
+  CHECK(pd::park_waiters() == 0);
+  CHECK(g_title.locks == locks_saturated);
+  // 20,000 2 ms sleeps would take 40,000 ms; non-parking fast-fail finishes in < 200 ms.
+  CHECK(elapsed_ms < 200);
+
+  pg::free_map(full.bytes);
+  CHECK(pd::breaches() == 0);
+}
+
+TEST(gpu_pager_park_concurrent_50k_cycles_zero_lost_wakeups) {
+  // (d) 50,000+ concurrent producer/consumer cycles on a capacity-1 saturated
+  // pool proving 0 lost wakeups under WaitOnAddress / WakeByAddressAll.
+  ScopedParkEnv env("1");
+
+  // Phase 1: 50,000 concurrent slot-capacity-1 cycles across 2 streaming
+  // producer threads and 1 consumer thread (1 page arena, 1 slot pinned so the
+  // remaining 15 slots toggle g_free_bytes between 64 KiB and 0 on every cycle).
+  {
+    MtArena a(1, 2 * kPage);
+    REQUIRE(a.base != 0);
+    Map pin(1, 0, {4096});
+    REQUIRE(pg::alloc_map(pin.bytes));
+
+    constexpr u32 kCycles = 50'000;
+    std::atomic<u32> claimed{0};
+    std::atomic<u32> freed{0};
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<Map> ready;
+
+    const auto started = std::chrono::steady_clock::now();
+    std::thread consumer([&] {
+      while (freed.load(std::memory_order_acquire) < kCycles) {
+        Map item(0, 0, {});
+        {
+          std::unique_lock lk(q_mu);
+          q_cv.wait(lk, [&] { return !ready.empty() || freed.load(std::memory_order_relaxed) >= kCycles; });
+          if (ready.empty()) continue;
+          item = ready.front();
+          ready.pop_front();
+        }
+        pg::free_map(item.bytes);
+        freed.fetch_add(1, std::memory_order_release);
+      }
+    });
+
+    auto producer_fn = [&] {
+      for (;;) {
+        const u32 id = claimed.fetch_add(1, std::memory_order_acq_rel);
+        if (id >= kCycles) break;
+        Map req(1, 0, {15 * 4096});
+        while (!pg::alloc_map(req.bytes)) {
+          // alloc_map already parked up to 2 ms on WaitOnAddress(&g_free_epoch).
+        }
+        {
+          const std::lock_guard lk(q_mu);
+          ready.push_back(req);
+        }
+        q_cv.notify_one();
+      }
+    };
+
+    std::thread p1(producer_fn);
+    std::thread p2(producer_fn);
+    p1.join();
+    p2.join();
+    q_cv.notify_all();
+    consumer.join();
+
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    const pd::ParkStats stats = pd::park_stats();
+    CHECK(freed.load() == kCycles);
+    CHECK(stats.park_waits > 0 && stats.park_wakes > 0);
+    CHECK(pd::park_waiters() == 0);
+    CHECK(pd::breaches() == 0);
+    // 50,000 lost wakeups at 2 ms each would stall for 100,000 ms; prompt
+    // WakeByAddressAll handoffs finish well under 15,000 ms.
+    CHECK(elapsed_ms < 15'000);
+
+    pg::free_map(pin.bytes);
+    CHECK(g_mt_title.used == 0 && pd::committed_bytes() == 0);
+  }
+
+  // Phase 2: 2,000 whole-block (VirtualAlloc commit/decommit + budget exhaustion)
+  // concurrent producer/consumer cycles (total = 52,000 cycles).
+  {
+    MtArena a(1, kPage);
+    REQUIRE(a.base != 0);
+    constexpr u32 kBlockCycles = 2'000;
+    std::atomic<u32> claimed{0};
+    std::atomic<u32> freed{0};
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<Map> ready;
+
+    std::thread consumer([&] {
+      while (freed.load(std::memory_order_acquire) < kBlockCycles) {
+        Map item(0, 0, {});
+        {
+          std::unique_lock lk(q_mu);
+          q_cv.wait(lk, [&] { return !ready.empty() || freed.load(std::memory_order_relaxed) >= kBlockCycles; });
+          if (ready.empty()) continue;
+          item = ready.front();
+          ready.pop_front();
+        }
+        pg::free_map(item.bytes);
+        freed.fetch_add(1, std::memory_order_release);
+      }
+    });
+
+    auto producer_fn = [&] {
+      for (;;) {
+        const u32 id = claimed.fetch_add(1, std::memory_order_acq_rel);
+        if (id >= kBlockCycles) break;
+        Map req(0, 1, {kPage});
+        while (!pg::alloc_map(req.bytes)) {
+        }
+        {
+          const std::lock_guard lk(q_mu);
+          ready.push_back(req);
+        }
+        q_cv.notify_one();
+      }
+    };
+
+    std::thread p1(producer_fn);
+    std::thread p2(producer_fn);
+    p1.join();
+    p2.join();
+    q_cv.notify_all();
+    consumer.join();
+
+    CHECK(freed.load() == kBlockCycles);
+    CHECK(pd::park_waiters() == 0 && pd::breaches() == 0);
+    CHECK(g_mt_title.used == 0 && pd::committed_bytes() == 0);
+  }
+}
+
+TEST(gpu_pager_park_abba_4thread_saturated_refusal_benchmark) {
+  // (e) 7x ABBA 4-thread saturated-pool refusal benchmark (3 refusing streaming
+  // threads requesting 128 KiB + 1 frame-retirement thread freeing/reallocating
+  // 64 KiB maps every ~400 us while 15/16 pages remain pinned).
+  using Steady = std::chrono::steady_clock;
+
+  struct LegResult {
+    f64 secs = 0.0;
+    u64 refusals = 0;
+    u64 fast_refusals = 0;
+    u64 lock_acqs = 0;
+    std::vector<u64> free_ns;
+    u64 breaches = 0;
+    u32 waiters_left = 0;
+  };
+
+  const auto run_leg = [](bool park_on) -> LegResult {
+    ScopedParkEnv env(park_on ? "1" : "0");
+    MtArena a(32, 16 * kPage);
+    if (a.base == 0) return {};
+
+    std::array<Map, 15> pinned = {
+        Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}),
+        Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}),
+        Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}), Map(0, 1, {kPage}),
+    };
+    for (Map& m : pinned) {
+      if (!pg::alloc_map(m.bytes)) return {};
+    }
+    Map churn(0, 1, {kPage});
+    if (!pg::alloc_map(churn.bytes)) return {};
+
+    constexpr u32 kStreamers = 3;
+    constexpr u32 kRetirements = 60;
+    constexpr auto kCadence = std::chrono::microseconds(400);
+
+    std::atomic<u32> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<bool> stop{false};
+    std::array<u64, kStreamers> thread_refusals{};
+    std::vector<u64> free_samples;
+    free_samples.reserve(kRetirements);
+
+    std::array<std::thread, kStreamers> streamers;
+    for (u32 s = 0; s < kStreamers; ++s) {
+      streamers[s] = std::thread([&, s] {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (!go.load(std::memory_order_acquire)) _mm_pause();
+        u64 refused_local = 0;
+        Map ask(0, 1, {2 * kPage});
+        while (!stop.load(std::memory_order_acquire)) {
+          if (!pg::alloc_map(ask.bytes)) {
+            ++refused_local;
+          } else {
+            pg::free_map(ask.bytes);
+          }
+        }
+        thread_refusals[s] = refused_local;
+      });
+    }
+
+    while (ready.load(std::memory_order_acquire) < kStreamers) _mm_pause();
+    const pd::ParkStats stats_before = pd::park_stats();
+    const u64 locks_before = g_mt_title.lock_acquisitions.load(std::memory_order_relaxed);
+    const auto t_start = Steady::now();
+    go.store(true, std::memory_order_release);
+
+    for (u32 r = 0; r < kRetirements; ++r) {
+      const auto due = t_start + (r + 1) * kCadence;
+      while (Steady::now() < due) _mm_pause();
+      const auto f0 = Steady::now();
+      pg::free_map(churn.bytes);
+      const auto f1 = Steady::now();
+      free_samples.push_back(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(f1 - f0).count()));
+      while (!pg::alloc_map(churn.bytes)) _mm_pause();
+    }
+
+    const auto t_end = Steady::now();
+    const u64 locks_after = g_mt_title.lock_acquisitions.load(std::memory_order_relaxed);
+    stop.store(true, std::memory_order_release);
+    // Wake any parked streamer promptly so leg teardown does not wait out 2 ms.
+    pg::line(1.0);
+    for (std::thread& th : streamers) th.join();
+
+    const pd::ParkStats stats_after = pd::park_stats();
+    u64 sum_refusals = 0;
+    for (const u64 n : thread_refusals) sum_refusals += n;
+
+    LegResult out;
+    out.secs = std::chrono::duration<f64>(t_end - t_start).count();
+    out.refusals = sum_refusals;
+    out.fast_refusals = stats_after.fast_refusals - stats_before.fast_refusals;
+    out.lock_acqs = locks_after - locks_before;
+    out.free_ns = std::move(free_samples);
+    out.breaches = pd::breaches();
+    out.waiters_left = pd::park_waiters();
+
+    pg::free_map(churn.bytes);
+    for (Map& m : pinned) pg::free_map(m.bytes);
+    return out;
+  };
+
+  // Warmup pair (excluded from confirmatory N = 7 ABBA statistics).
+  (void)run_leg(false);
+  (void)run_leg(true);
+
+  constexpr usize kBlocks = 7;
+  std::vector<f64> a_ref_rates, b_ref_rates, ref_ratios;
+  std::vector<f64> a_lock_rates, b_lock_rates, lock_ratios;
+  std::vector<f64> a_p50s, b_p50s, a_p99s, b_p99s;
+  u64 total_b_refusals = 0, total_b_fast = 0;
+
+  for (usize block = 0; block < kBlocks; ++block) {
+    const LegResult a1 = run_leg(false);
+    const LegResult b1 = run_leg(true);
+    const LegResult b2 = run_leg(true);
+    const LegResult a2 = run_leg(false);
+
+    REQUIRE(a1.secs > 0.0 && a2.secs > 0.0 && b1.secs > 0.0 && b2.secs > 0.0);
+    CHECK(a1.breaches == 0 && a2.breaches == 0 && b1.breaches == 0 && b2.breaches == 0);
+    CHECK(b1.waiters_left == 0 && b2.waiters_left == 0);
+
+    const f64 a_ref = static_cast<f64>(a1.refusals + a2.refusals) / (a1.secs + a2.secs);
+    const f64 b_ref = static_cast<f64>(b1.refusals + b2.refusals) / (b1.secs + b2.secs);
+    const f64 a_lck = static_cast<f64>(a1.lock_acqs + a2.lock_acqs) / (a1.secs + a2.secs);
+    const f64 b_lck = static_cast<f64>(b1.lock_acqs + b2.lock_acqs) / (b1.secs + b2.secs);
+
+    std::vector<u64> a_free = a1.free_ns;
+    a_free.insert(a_free.end(), a2.free_ns.begin(), a2.free_ns.end());
+    std::sort(a_free.begin(), a_free.end());
+
+    std::vector<u64> b_free = b1.free_ns;
+    b_free.insert(b_free.end(), b2.free_ns.begin(), b2.free_ns.end());
+    std::sort(b_free.begin(), b_free.end());
+
+    a_ref_rates.push_back(a_ref);
+    b_ref_rates.push_back(b_ref);
+    ref_ratios.push_back(b_ref > 0.0 ? a_ref / b_ref : 0.0);
+    a_lock_rates.push_back(a_lck);
+    b_lock_rates.push_back(b_lck);
+    lock_ratios.push_back(b_lck > 0.0 ? a_lck / b_lck : 0.0);
+    a_p50s.push_back(static_cast<f64>(quantile_sorted(a_free, 0.50)));
+    b_p50s.push_back(static_cast<f64>(quantile_sorted(b_free, 0.50)));
+    a_p99s.push_back(static_cast<f64>(quantile_sorted(a_free, 0.99)));
+    b_p99s.push_back(static_cast<f64>(quantile_sorted(b_free, 0.99)));
+
+    total_b_refusals += b1.refusals + b2.refusals;
+    total_b_fast += b1.fast_refusals + b2.fast_refusals;
+  }
+
+  const SummaryStats s_a_ref = summarize_f64(a_ref_rates);
+  const SummaryStats s_b_ref = summarize_f64(b_ref_rates);
+  const SummaryStats s_ratio = summarize_f64(ref_ratios);
+  const SummaryStats s_a_lck = summarize_f64(a_lock_rates);
+  const SummaryStats s_b_lck = summarize_f64(b_lock_rates);
+  const SummaryStats s_lratio = summarize_f64(lock_ratios);
+  const SummaryStats s_a_p50 = summarize_f64(a_p50s);
+  const SummaryStats s_b_p50 = summarize_f64(b_p50s);
+  const SummaryStats s_a_p99 = summarize_f64(a_p99s);
+  const SummaryStats s_b_p99 = summarize_f64(b_p99s);
+
+  std::printf(
+      "  [abba-pager 7x] refusals/s: A(=0) med=%.0f (IQR=%.0f) vs B(=1) med=%.0f (IQR=%.0f) [%.1fx collapse]\n"
+      "  [abba-pager 7x] locks/s:    A(=0) med=%.0f (IQR=%.0f) vs B(=1) med=%.0f (IQR=%.0f) [%.1fx collapse]\n"
+      "  [abba-pager 7x] free_map:   A(=0) p50=%.0f ns (IQR=%.0f) p99=%.0f ns (IQR=%.0f) | "
+      "B(=1) p50=%.0f ns (IQR=%.0f) p99=%.0f ns (IQR=%.0f) | B fast_share=%.2f%%\n",
+      s_a_ref.median, s_a_ref.iqr, s_b_ref.median, s_b_ref.iqr, s_ratio.median, s_a_lck.median, s_a_lck.iqr,
+      s_b_lck.median, s_b_lck.iqr, s_lratio.median, s_a_p50.median, s_a_p50.iqr, s_a_p99.median, s_a_p99.iqr,
+      s_b_p50.median, s_b_p50.iqr, s_b_p99.median, s_b_p99.iqr,
+      total_b_refusals > 0 ? (100.0 * static_cast<f64>(total_b_fast) / static_cast<f64>(total_b_refusals)) : 0.0);
+
+  CHECK(s_ratio.median >= 10.0);
+  CHECK(s_lratio.median >= 10.0);
+  CHECK(total_b_refusals > 0 && total_b_fast * 100 >= total_b_refusals * 95);
 }

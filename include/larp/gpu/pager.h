@@ -120,6 +120,10 @@ struct PagerHooks {
   // texevents::placed_in(base, len): the textures placed there, their bytes
   // and the bytes of them on pages that hold nothing else (the frame line).
   void (*texevents_placed_in)(u64 base, u64 len, u64* textures, u64* bytes, u64* pages) = nullptr;
+  // Whether the calling thread may park briefly on a refused allocation
+  // (null: true; render, recording and mixer threads return false and never
+  // sleep).
+  bool (*may_park)() noexcept = nullptr;
 };
 void set_pager_hooks(const PagerHooks& hooks) noexcept;
 [[nodiscard]] const PagerHooks& pager_hooks() noexcept;
@@ -282,6 +286,47 @@ inline constexpr usize kBlocksCpu = 0, kBlocksGpu = 1, kSlotsCpu = 2, kSlotsGpu 
 [[nodiscard]] u64 committed_bytes() noexcept;
 // As before install and open (tests).
 void reset();
+
+// Lock-free fast-fail admission, 85%/75% starve watermark hysteresis, and
+// bounded 2 ms WaitOnAddress parking (LARP_NEO_PAGER_PARK=1).
+inline constexpr usize kSizeClasses = 32 + kMaxOrder + 1;
+inline constexpr u32 kParkTimeoutMs = 2;
+
+// 85% / 75% starve watermark thresholds for `budget` bytes, overflow-safe
+// across the full u64 range.
+[[nodiscard]] constexpr u64 starve_high_watermark(u64 budget) noexcept {
+  return (budget / 100) * 85 + ((budget % 100) * 85) / 100;
+}
+[[nodiscard]] constexpr u64 starve_low_watermark(u64 budget) noexcept {
+  return (budget / 100) * 75 + ((budget % 100) * 75) / 100;
+}
+
+// Single-chunk size class in [0, kSizeClasses):
+// 0..15: CPU small chunk of 1..16 slots;
+// 16..31: GPU small chunk of 1..16 slots;
+// 32..52: block chunk of buddy order 0..kMaxOrder.
+[[nodiscard]] constexpr usize chunk_size_class(u64 bytes, bool gpu) noexcept {
+  if (bytes < kBig) {
+    const u32 slots = slots_for(bytes);
+    return (gpu ? 16u : 0u) + (slots - 1u);
+  }
+  const usize order = order_for(round64k(bytes));
+  return 32 + (order <= kMaxOrder ? order : kMaxOrder);
+}
+
+struct ParkStats {
+  u64 fast_refusals = 0;
+  u64 park_waits = 0;
+  u64 park_wakes = 0;
+  u64 wake_broadcasts = 0;
+};
+
+[[nodiscard]] bool park_enabled();
+[[nodiscard]] u64 free_bytes_mirror() noexcept;
+[[nodiscard]] u32 free_epoch() noexcept;
+[[nodiscard]] u32 fail_epoch(usize cls) noexcept;
+[[nodiscard]] u32 park_waiters() noexcept;
+[[nodiscard]] ParkStats park_stats() noexcept;
 
 }  // namespace detail
 
