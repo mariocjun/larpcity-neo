@@ -64,6 +64,7 @@
 #include "larp/hle/resolver.h"
 #include "larp/hle/runtime.h"
 #include "larp/hle/settings.h"
+#include "larp/loader/console_insn.h"
 #include "larp/loader/crash.h"
 #include "larp/loader/hooks.h"
 #include "larp/loader/image.h"
@@ -491,6 +492,7 @@ int run(const RunArgs& args, const nvprofile::StartHeap& heap) {
     hle::d3d12x::set_default_present_cap(1920, 1080);
   }
   crash::report_crashes();
+  console_insn::configure();
   crash::log_crashes_to(temp->parent_path() / "crashes.log");
   crashinfo::describe_run(*image, hash, *images, temp->parent_path());
   hle::kernel::report_host_aborts();

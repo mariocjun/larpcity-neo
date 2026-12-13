@@ -549,7 +549,6 @@ void report_crashes() {
   // Registers handlers that only read the exception they are given; the
   // title's own filter, once it sets one, takes the place of ours and calls
   // report_unhandled first.
-  console_insn::configure();
   start_reports();
   AddVectoredExceptionHandler(0, &handler);
   SetUnhandledExceptionFilter(&unhandled_filter);
