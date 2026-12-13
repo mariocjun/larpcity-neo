@@ -1,22 +1,26 @@
 // The real SendCalls (gpu-host-15b1; host_sends.h): pieces', host copies' and the heap feed's sends, sparse's
 // mappings, the D3D12 list and queue calls, retire and retire_release, cardzones' waits, the clock and fail.
 // graphics_send and copies_behind_tiles (host-17's) do nothing until host-21 sets them.
-#include "larp/gpu/host_sends.h"
-
-#include <windows.h>
-#include <d3d12.h>
-
 #include <tuple>
 #include <utility>
 
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/host_retire.h"
+#include "larp/gpu/host_sends.h"
 #include "larp/gpu/perf_flags.h"
+#include "larp/gpu/poolheap.h"
 #include "larp/gpu/shadow_copy.h"
 #include "larp/gpu/sparse.h"
 
 #include "larp/gpu/host.h"
+
+#ifdef _WIN32
+#include <d3d12.h>
+#include <windows.h>
+
+#include "larp/gpu/host_order.h"
+#endif
 
 namespace larp::gpu::host {
 
@@ -40,7 +44,15 @@ SendCalls real_send_calls() noexcept {
   c.copy_buffer = [](const SendRef& copy) { return static_cast<ID3D12Resource*>(copy->buffer.get()); };
   c.heap_queued = [] { return heapfeed::queued(); };
   c.heap_take = [](u64 number) { return heapfeed::take_for_send(number); };
-  c.sparse_send = [] { sparse::send(); };
+  c.sparse_send = [] {
+    sparse::send();
+    if (poolheap::has_pending_tile_mappings()) {
+      if (Host* h = host()) {
+        tiles_send(*h, false, [](void* q) { poolheap::flush_tile_mappings(static_cast<ID3D12CommandQueue*>(q)); });
+        geometry_tiles_sent(*h);
+      }
+    }
+  };
   c.copies_behind_tiles = [](Host&) {};
   c.graphics_send = [](Host&, usize, const std::function<bool(const Touch&)>&) {};
   c.opt_copy_batch = [] { return perf_flags::opt_copy_batch(); };

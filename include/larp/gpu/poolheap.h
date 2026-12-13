@@ -47,6 +47,7 @@
 #include "larp/core/base.h"
 
 struct D3D12_RESOURCE_DESC;
+struct ID3D12CommandQueue;
 struct ID3D12Device;
 struct ID3D12Heap;
 struct ID3D12Object;
@@ -82,6 +83,37 @@ void refused() noexcept;
 // The description of a host buffer of `size` bytes, as the host's
 // unordered-access buffers are made.
 void buffer_desc(u64 size, D3D12_RESOURCE_DESC* out) noexcept;
+
+// Whether LARP_NEO_TILED_POOLHEAP is enabled ("1" or "on", ASCII/Unicode
+// whitespace-trimmed; default off so placed resources stay untouched).
+[[nodiscard]] bool tiled_enabled();
+
+// Creates and binds the host copy of the alias-pool buffer at `address` of
+// `size` bytes: when LARP_NEO_TILED_POOLHEAP=1 and the host device supports
+// D3D12_TILED_RESOURCES_TIER_2 (or higher), creates a reserved buffer via
+// CreateReservedResource, holds its physical heap, and issues a single batched
+// UpdateTileMappings call on `queue` over its coalesced 64 KiB tile runs;
+// otherwise falls back to CreatePlacedResource. Returns null when not in the
+// layout or refused.
+[[nodiscard]] ID3D12Resource* create_buffer(usize address, u64 size, ID3D12CommandQueue* queue);
+
+// Pending tiled-buffer hooks for Host::owned_title_buffer + submission sends:
+// `buffer(address, size)` records the current thread's tiled buffer ticket when
+// the member was laid out in 64 KiB tiles, `create_pending_tiled_buffer` makes
+// the reserved buffer and queues its coalesced tile runs, and
+// `flush_tile_mappings` issues one batched UpdateTileMappings per queued buffer
+// ahead of the next submission on the graphics queue.
+#ifdef _WIN32
+[[nodiscard]] bool has_pending_tiled_buffer(ID3D12Heap* heap, u64 offset, u64 size) noexcept;
+[[nodiscard]] ID3D12Resource* create_pending_tiled_buffer(ID3D12Device* device, ID3D12Heap* heap, u64 size);
+[[nodiscard]] bool has_pending_tile_mappings() noexcept;
+void flush_tile_mappings(ID3D12CommandQueue* queue);
+#else
+[[nodiscard]] inline bool has_pending_tiled_buffer(ID3D12Heap*, u64, u64) noexcept { return false; }
+[[nodiscard]] inline ID3D12Resource* create_pending_tiled_buffer(ID3D12Device*, ID3D12Heap*, u64) { return nullptr; }
+[[nodiscard]] inline bool has_pending_tile_mappings() noexcept { return false; }
+inline void flush_tile_mappings(ID3D12CommandQueue*) {}
+#endif
 
 // A 64 KiB page of title memory that shows a physical page: its address and
 // that page as two numbers, the same for one physical page at every address
@@ -223,6 +255,114 @@ Packing pack(std::span<const Span> members, std::span<const Page> pages, usize h
   sharing.shares = shares_of(pages_of);
   return placer == Placer::Reference ? place_all(std::move(sharing), heaps_n) : place_min(std::move(sharing), heaps_n);
 }
+
+// One 64 KiB virtual tile of a reserved buffer mapped to a 64 KiB physical
+// tile of its heap.
+struct TileMapping {
+  u32 virtual_tile = 0;
+  u32 heap_tile = 0;
+
+  friend constexpr bool operator==(const TileMapping&, const TileMapping&) = default;
+};
+
+// Maximal contiguous stretch of virtual 64 KiB tiles [virtual_tile,
+// virtual_tile + count) mapped to contiguous physical heap tiles [heap_tile,
+// heap_tile + count), for a single batched UpdateTileMappings call.
+struct TileRun {
+  u32 virtual_tile = 0;
+  u32 heap_tile = 0;
+  u32 count = 0;
+
+  friend constexpr bool operator==(const TileRun&, const TileRun&) = default;
+};
+
+[[nodiscard]] std::vector<TileRun> coalesce_tile_runs(std::span<const TileMapping> mappings);
+[[nodiscard]] std::vector<TileRun> coalesce_tile_runs(std::span<const u32> heap_tiles);
+
+// A member laid out in a mixed placed + 64 KiB tiled reservation: `tiled`
+// members carry their coalesced 64 KiB virtual-to-heap tile runs (`runs`),
+// while `!tiled` members carry their contiguous byte `offset`.
+struct TiledOne {
+  usize index = 0;
+  u64 size = 0;
+  u64 alignment = 0;
+  usize heap = 0;
+  u64 offset = 0;
+  bool tiled = false;
+  std::vector<TileRun> runs;
+};
+
+struct TiledPacking {
+  std::vector<TiledOne> ones;
+  // Each heap's bytes and alignment.
+  std::vector<std::pair<u64, u64>> heaps;
+};
+
+struct TiledSharing {
+  std::vector<TiledOne> ones;
+  std::vector<std::vector<std::array<usize, 2>>> unique_pages;
+  std::vector<std::vector<std::pair<u32, std::array<usize, 2>>>> virtual_pages;
+  BitMatrix shares;
+};
+
+[[nodiscard]] TiledPacking place_all_tiled(TiledSharing sharing, usize heaps_n, Placer placer = Placer::Reference);
+
+template <class SizeOf, class IsTiled>
+[[nodiscard]] TiledPacking pack_tiled(std::span<const Span> members, std::span<const Page> pages, usize heaps_n,
+                                      SizeOf&& size_of, IsTiled&& is_tiled, Placer placer = Placer::Reference) {
+  TiledSharing sharing;
+  for (usize index = 0; index < members.size(); ++index) {
+    const auto [first, last] = under(pages, members[index].address, members[index].end);
+    if (first == last) continue;
+    const std::optional<Size> size = size_of(index);
+    if (!size) continue;
+    const bool member_tiled = static_cast<bool>(is_tiled(index));
+    const u64 virtual_limit = (size->size + kPage - 1) / kPage;
+    const usize base_page = members[index].address & ~(kPage - 1);
+    std::vector<std::array<usize, 2>> uniq;
+    std::vector<std::pair<u32, std::array<usize, 2>>> vpages;
+    for (usize p = first; p < last; ++p) {
+      const auto& phys = pages[p].page;
+      bool seen = false;
+      for (const auto& existing : uniq) {
+        if (existing == phys) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) uniq.push_back(phys);
+      if (member_tiled && pages[p].at >= base_page) {
+        const u64 v = (pages[p].at - base_page) / kPage;
+        if (v < virtual_limit) {
+          const u32 vt = static_cast<u32>(v);
+          if (!vpages.empty() && vpages.back().first == vt) {
+            vpages.back().second = phys;
+          } else {
+            vpages.emplace_back(vt, phys);
+          }
+        }
+      }
+    }
+    if (member_tiled && vpages.empty()) continue;
+    sharing.ones.push_back(TiledOne{index, size->size, size->alignment, size->heap, 0, member_tiled, {}});
+    sharing.unique_pages.push_back(std::move(uniq));
+    sharing.virtual_pages.push_back(std::move(vpages));
+  }
+  sharing.shares = shares_of(sharing.unique_pages);
+  return place_all_tiled(std::move(sharing), heaps_n, placer);
+}
+
+struct TiledStats {
+  u64 tiled_layouts = 0;
+  u64 tiled_buffers = 0;
+  u64 update_calls = 0;
+  u64 coalesced_runs = 0;
+  u64 mapped_tiles = 0;
+};
+[[nodiscard]] TiledStats tiled_stats() noexcept;
+// Overrides the device's D3D12_TILED_RESOURCES_TIER in tests (nullopt: query
+// the real device; cleared by reset()).
+void set_tiled_tier_override(std::optional<u32> tier) noexcept;
 
 // Since the start: layouts made, textures and buffers placed, host copies
 // asked for that the layout does not have (made after it) and whose

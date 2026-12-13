@@ -5,16 +5,19 @@
 #include <atomic>
 #include <bit>
 #include <cstdlib>
-#include <string_view>
 #include <format>
 #include <map>
 #include <mutex>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 
+#include "env_win.h"
 #include "larp/core/log.h"
+#include "larp/core/switch.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/hostmem.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/poolheap.h"
 #include "larp/gpu/resource.h"
 
@@ -44,6 +47,8 @@ struct Place {
   usize heap = 0;
   u64 offset = 0;
   D3D12_RESOURCE_DESC desc{};
+  bool tiled = false;
+  std::vector<TileRun> runs;
 };
 
 using Range = std::pair<usize, usize>;
@@ -92,6 +97,132 @@ std::optional<State> g_state;
 
 std::atomic<u64> g_count[kCounts];
 std::atomic<u64> g_last[3];
+
+neo::Switch g_tiled_switch{0};
+std::mutex g_switch_mu;
+std::atomic<bool> g_has_tier_override{false};
+std::atomic<u32> g_tier_override{0};
+
+std::atomic<u64> g_tiled_layouts{0};
+std::atomic<u64> g_tiled_buffers{0};
+std::atomic<u64> g_tiled_update_calls{0};
+std::atomic<u64> g_tiled_coalesced_runs{0};
+std::atomic<u64> g_tiled_mapped_tiles{0};
+
+struct PendingTiledTicket {
+  bool active = false;
+  ID3D12Heap* heap = nullptr;
+  u64 size = 0;
+  std::vector<TileRun> runs;
+};
+thread_local PendingTiledTicket t_pending_tiled;
+
+class PendingMapping {
+ public:
+  PendingMapping(ID3D12Resource* resource, ID3D12Heap* heap, std::vector<TileRun>&& runs) noexcept
+      : resource_(resource), heap_(heap), runs_(std::move(runs)) {
+    if (resource_ != nullptr) resource_->AddRef();
+    if (heap_ != nullptr) heap_->AddRef();
+  }
+  PendingMapping(PendingMapping&& other) noexcept
+      : resource_(std::exchange(other.resource_, nullptr)),
+        heap_(std::exchange(other.heap_, nullptr)),
+        runs_(std::move(other.runs_)) {}
+  PendingMapping& operator=(PendingMapping&& other) noexcept {
+    if (this != &other) {
+      release();
+      resource_ = std::exchange(other.resource_, nullptr);
+      heap_ = std::exchange(other.heap_, nullptr);
+      runs_ = std::move(other.runs_);
+    }
+    return *this;
+  }
+  PendingMapping(const PendingMapping&) = delete;
+  PendingMapping& operator=(const PendingMapping&) = delete;
+  ~PendingMapping() { release(); }
+
+  [[nodiscard]] ID3D12Resource* resource() const noexcept { return resource_; }
+  [[nodiscard]] ID3D12Heap* heap() const noexcept { return heap_; }
+  [[nodiscard]] std::span<const TileRun> runs() const noexcept { return runs_; }
+
+ private:
+  void release() noexcept {
+    if (resource_ != nullptr) {
+      resource_->Release();
+      resource_ = nullptr;
+    }
+    if (heap_ != nullptr) {
+      heap_->Release();
+      heap_ = nullptr;
+    }
+  }
+
+  ID3D12Resource* resource_ = nullptr;
+  ID3D12Heap* heap_ = nullptr;
+  std::vector<TileRun> runs_;
+};
+
+std::mutex g_mappings_mu;
+std::vector<PendingMapping> g_pending_mappings;
+std::atomic<bool> g_mappings_due{false};
+
+bool runs_fit_resource(ID3D12Device* device, ID3D12Resource* resource, std::span<const TileRun> runs) noexcept {
+  if (device == nullptr || resource == nullptr || runs.empty()) return false;
+  UINT total_tiles = 0;
+  device->GetResourceTiling(resource, &total_tiles, nullptr, nullptr, nullptr, 0, nullptr);
+  if (total_tiles == 0) return false;
+  for (const TileRun& r : runs) {
+    if (r.count == 0 || r.virtual_tile > total_tiles || r.count > total_tiles - r.virtual_tile) return false;
+  }
+  return true;
+}
+
+void apply_tile_runs(ID3D12CommandQueue* queue, ID3D12Resource* resource, ID3D12Heap* heap,
+                     std::span<const TileRun> runs) {
+  if (queue == nullptr || resource == nullptr || heap == nullptr || runs.empty()) return;
+  const usize n = runs.size();
+  u64 total_mapped = 0;
+  constexpr usize kStackCap = 16;
+  if (n <= kStackCap) {
+    std::array<D3D12_TILED_RESOURCE_COORDINATE, kStackCap> coords{};
+    std::array<D3D12_TILE_REGION_SIZE, kStackCap> regions{};
+    std::array<D3D12_TILE_RANGE_FLAGS, kStackCap> flags{};
+    std::array<UINT, kStackCap> offsets{};
+    std::array<UINT, kStackCap> counts{};
+    for (usize i = 0; i < n; ++i) {
+      coords[i] = {runs[i].virtual_tile, 0, 0, 0};
+      regions[i].NumTiles = runs[i].count;
+      regions[i].UseBox = FALSE;
+      flags[i] = D3D12_TILE_RANGE_FLAG_NONE;
+      offsets[i] = runs[i].heap_tile;
+      counts[i] = runs[i].count;
+      total_mapped += runs[i].count;
+    }
+    queue->UpdateTileMappings(resource, static_cast<UINT>(n), coords.data(), regions.data(), heap, static_cast<UINT>(n),
+                              flags.data(), offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+  } else {
+    std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords(n);
+    std::vector<D3D12_TILE_REGION_SIZE> regions(n);
+    std::vector<D3D12_TILE_RANGE_FLAGS> flags(n);
+    std::vector<UINT> offsets(n);
+    std::vector<UINT> counts(n);
+    for (usize i = 0; i < n; ++i) {
+      coords[i] = {runs[i].virtual_tile, 0, 0, 0};
+      regions[i] = {};
+      regions[i].NumTiles = runs[i].count;
+      regions[i].UseBox = FALSE;
+      flags[i] = D3D12_TILE_RANGE_FLAG_NONE;
+      offsets[i] = runs[i].heap_tile;
+      counts[i] = runs[i].count;
+      total_mapped += runs[i].count;
+    }
+    queue->UpdateTileMappings(resource, static_cast<UINT>(n), coords.data(), regions.data(), heap, static_cast<UINT>(n),
+                              flags.data(), offsets.data(), counts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+  }
+  g_tiled_update_calls.fetch_add(1, std::memory_order_relaxed);
+  g_tiled_coalesced_runs.fetch_add(n, std::memory_order_relaxed);
+  g_tiled_mapped_tiles.fetch_add(total_mapped, std::memory_order_relaxed);
+}
 
 std::optional<Range> pool_range_of(usize address) {
   Range r;
@@ -167,14 +298,20 @@ std::optional<Why> lay_out(const std::map<usize, Member>& members, Range range, 
   if (g_hooks.regions_pool_pages == nullptr || !g_hooks.regions_pool_pages(range.first, range.second, &pages))
     return Why::Busy;
   D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
-  const bool one_heap = SUCCEEDED(host->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options)) &&
-                        options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2;
+  const bool options_ok = SUCCEEDED(host->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options));
+  const bool one_heap = options_ok && options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2;
+  u32 tiled_tier = options_ok ? static_cast<u32>(options.TiledResourcesTier) : 0;
+  if (g_has_tier_override.load(std::memory_order_acquire)) {
+    tiled_tier = g_tier_override.load(std::memory_order_acquire);
+  }
   std::vector<Span> spans;
   std::vector<const Member*> of;
+  bool any_buffer = false;
   const auto first = members.lower_bound(range.first), last = members.lower_bound(range.second);
   for (auto it = first; it != last; ++it) {
     spans.push_back(Span{it->first, it->second.end});
     of.push_back(&it->second);
+    if (it->second.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) any_buffer = true;
   }
   const usize heaps_n = one_heap ? 1 : 3;
   // The reference order reproduces the original offsets. Searching for
@@ -183,37 +320,60 @@ std::optional<Why> lay_out(const std::map<usize, Member>& members, Range range, 
     const char* mode = std::getenv("LARP_POOLHEAP_FIT");
     return mode && std::string_view(mode) == "smallest" ? Placer::Smallest : Placer::Reference;
   }();
-  const Packing packing = pack(
-      spans, pages, heaps_n,
-      [&](usize index) -> std::optional<Size> {
-        const Member& m = *of[index];
-        const usize heap = one_heap ? 0 : kind(m.desc);
-        if (m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-          return Size{next_multiple_of(m.desc.Width, kPage), kPage, heap};
-        const D3D12_RESOURCE_ALLOCATION_INFO info = host->GetResourceAllocationInfo(0, 1, &m.desc);
-        if (info.SizeInBytes == UINT64_MAX || info.Alignment == 0) return std::nullopt;
-        // What it takes made castable, where the host says: no less than that.
-        const auto castable = castable_info(host, m.desc, m.casts);
-        return Size{std::max(info.SizeInBytes, castable ? castable->first : 0),
-                    std::max({info.Alignment, castable ? castable->second : 0, u64{kPage}}), heap};
-      },
-      placer);
-  static constexpr D3D12_HEAP_FLAGS kFlags[3] = {D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
-                                                 D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-                                                 D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+  const auto size_of_member = [&](usize index) -> std::optional<Size> {
+    const Member& m = *of[index];
+    const usize heap = one_heap ? 0 : kind(m.desc);
+    if (m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+      return Size{next_multiple_of(m.desc.Width, kPage), kPage, heap};
+    const D3D12_RESOURCE_ALLOCATION_INFO info = host->GetResourceAllocationInfo(0, 1, &m.desc);
+    if (info.SizeInBytes == UINT64_MAX || info.Alignment == 0) return std::nullopt;
+    // What it takes made castable, where the host says: no less than that.
+    const auto castable = castable_info(host, m.desc, m.casts);
+    return Size{std::max(info.SizeInBytes, castable ? castable->first : 0),
+                std::max({info.Alignment, castable ? castable->second : 0, u64{kPage}}), heap};
+  };
+  const bool use_tiled_buffers =
+      any_buffer && tiled_enabled() && tiled_tier >= static_cast<u32>(D3D12_TILED_RESOURCES_TIER_2);
+  std::vector<std::pair<u64, u64>> heap_shapes;
+  usize laid_members = 0;
+  u64 own = 0;
   Layout layout;
   layout.range = range;
   layout.placement = placement;
+  if (use_tiled_buffers) {
+    TiledPacking tiled_packing = pack_tiled(
+        spans, pages, heaps_n, size_of_member,
+        [&](usize index) { return of[index]->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER; }, placer);
+    heap_shapes = std::move(tiled_packing.heaps);
+    laid_members = tiled_packing.ones.size();
+    for (TiledOne& o : tiled_packing.ones) {
+      own += o.size;
+      layout.places[spans[o.index].address] = Place{o.heap, o.offset, of[o.index]->desc, o.tiled, std::move(o.runs)};
+    }
+    g_tiled_layouts.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    const Packing packing = pack(spans, pages, heaps_n, size_of_member, placer);
+    heap_shapes = packing.heaps;
+    laid_members = packing.ones.size();
+    for (const One& o : packing.ones) {
+      own += o.size;
+      layout.places[spans[o.index].address] = Place{o.heap, o.offset, of[o.index]->desc, false, {}};
+    }
+  }
+  static constexpr D3D12_HEAP_FLAGS kFlags[3] = {D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+                                                 D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                                                 D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
   u64 held = 0;
-  for (usize n = 0; n < packing.heaps.size(); ++n) {
+  for (usize n = 0; n < heap_shapes.size(); ++n) {
     D3D12_HEAP_DESC desc{};
-    desc.SizeInBytes = packing.heaps[n].first;
+    desc.SizeInBytes = heap_shapes[n].first;
     desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-    desc.Alignment = packing.heaps[n].second;
+    desc.Alignment = heap_shapes[n].second;
     desc.Flags = one_heap ? D3D12_HEAP_FLAG_NONE : kFlags[n];
     ID3D12Heap* heap = nullptr;
     const HRESULT made = host->CreateHeap(&desc, __uuidof(ID3D12Heap), reinterpret_cast<void**>(&heap));
     if (FAILED(made) || heap == nullptr) {
+      if (heap != nullptr) heap->Release();
       log_text(Level::Warn, kModule,
                std::format("alias pool: no heap for its host copies: each gets memory of its own error={:#010x} "
                            "bytes={}",
@@ -227,10 +387,8 @@ std::optional<Why> lay_out(const std::map<usize, Member>& members, Range range, 
     held += desc.SizeInBytes;
     layout.heaps.push_back(heap);
   }
-  u64 own = 0;
-  for (const One& o : packing.ones) own += o.size;
   g_count[kLaidOut].fetch_add(1, std::memory_order_relaxed);
-  g_last[0].store(packing.ones.size(), std::memory_order_relaxed);
+  g_last[0].store(laid_members, std::memory_order_relaxed);
   g_last[1].store(own, std::memory_order_relaxed);
   g_last[2].store(held, std::memory_order_relaxed);
   if (log_cap() >= Level::Debug)
@@ -238,14 +396,20 @@ std::optional<Why> lay_out(const std::map<usize, Member>& members, Range range, 
              std::format("alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB "
                          "with memory of its own each, {} MB in {} heap(s), members overlapping only where the title "
                          "has them share a page",
-                         range.first, range.second - range.first, packing.ones.size(), spans.size(), own >> 20,
-                         held >> 20, layout.heaps.size()));
-  for (const One& o : packing.ones) layout.places[spans[o.index].address] = Place{o.heap, o.offset, of[o.index]->desc};
+                         range.first, range.second - range.first, laid_members, spans.size(), own >> 20, held >> 20,
+                         layout.heaps.size()));
   *out = std::move(layout);
   return std::nullopt;
 }
 
-std::optional<Placed> place(usize address, const D3D12_RESOURCE_DESC& desc) {
+struct FoundPlace {
+  ID3D12Heap* heap = nullptr;
+  u64 offset = 0;
+  bool tiled = false;
+  std::vector<TileRun> runs;
+};
+
+std::optional<FoundPlace> find_place(usize address, const D3D12_RESOURCE_DESC& desc) {
   const std::optional<Range> range = pool_range_of(address);
   if (!range) return std::nullopt;
   if (!cardmem::share_pool()) return std::nullopt;
@@ -291,7 +455,13 @@ std::optional<Placed> place(usize address, const D3D12_RESOURCE_DESC& desc) {
   }
   ID3D12Heap* const heap = layout->heaps[found->second.heap];
   heap->AddRef();
-  return Placed{heap, found->second.offset};
+  return FoundPlace{heap, found->second.offset, found->second.tiled, found->second.runs};
+}
+
+std::optional<Placed> place(usize address, const D3D12_RESOURCE_DESC& desc) {
+  const std::optional<FoundPlace> found = find_place(address, desc);
+  if (!found) return std::nullopt;
+  return Placed{found->heap, found->offset};
 }
 
 // The placer's arithmetic, on one heap's members: constexpr, so that the
@@ -736,6 +906,277 @@ Packing place_all(Sharing sharing, usize heaps_n) { return lay_heaps(std::move(s
 
 Packing place_min(Sharing sharing, usize heaps_n) { return lay_heaps(std::move(sharing), heaps_n, Placer::Smallest); }
 
+std::vector<TileRun> coalesce_tile_runs(std::span<const TileMapping> mappings) {
+  std::vector<TileRun> out;
+  if (mappings.empty()) return out;
+  const bool sorted = std::is_sorted(mappings.begin(), mappings.end(), [](const TileMapping& a, const TileMapping& b) {
+    return a.virtual_tile < b.virtual_tile;
+  });
+  bool unique_virtual = sorted;
+  if (sorted) {
+    for (usize i = 1; i < mappings.size(); ++i) {
+      if (mappings[i - 1].virtual_tile == mappings[i].virtual_tile) {
+        unique_virtual = false;
+        break;
+      }
+    }
+  }
+  std::vector<TileMapping> scratch;
+  std::span<const TileMapping> ordered = mappings;
+  if (!unique_virtual) {
+    scratch.assign(mappings.begin(), mappings.end());
+    std::stable_sort(scratch.begin(), scratch.end(),
+                     [](const TileMapping& a, const TileMapping& b) { return a.virtual_tile < b.virtual_tile; });
+    usize write = 0;
+    for (usize i = 0; i < scratch.size(); ++i) {
+      if (write > 0 && scratch[write - 1].virtual_tile == scratch[i].virtual_tile) {
+        scratch[write - 1].heap_tile = scratch[i].heap_tile;
+      } else {
+        scratch[write++] = scratch[i];
+      }
+    }
+    scratch.resize(write);
+    ordered = scratch;
+  }
+  out.reserve(ordered.size());
+  for (const TileMapping& m : ordered) {
+    if (!out.empty()) {
+      TileRun& last = out.back();
+      if (last.virtual_tile + last.count == m.virtual_tile && last.heap_tile + last.count == m.heap_tile) {
+        ++last.count;
+        continue;
+      }
+    }
+    out.push_back(TileRun{m.virtual_tile, m.heap_tile, 1});
+  }
+  return out;
+}
+
+std::vector<TileRun> coalesce_tile_runs(std::span<const u32> heap_tiles) {
+  std::vector<TileRun> out;
+  if (heap_tiles.empty()) return out;
+  out.reserve(heap_tiles.size());
+  for (usize i = 0; i < heap_tiles.size(); ++i) {
+    const u32 vt = static_cast<u32>(i);
+    const u32 ht = heap_tiles[i];
+    if (!out.empty()) {
+      TileRun& last = out.back();
+      if (last.virtual_tile + last.count == vt && last.heap_tile + last.count == ht) {
+        ++last.count;
+        continue;
+      }
+    }
+    out.push_back(TileRun{vt, ht, 1});
+  }
+  return out;
+}
+
+TiledPacking place_all_tiled(TiledSharing sharing, usize heaps_n, Placer placer) {
+  std::vector<TiledOne>& ones = sharing.ones;
+  const usize n = ones.size();
+  TiledPacking out;
+  out.heaps.reserve(heaps_n);
+
+  for (usize h = 0; h < heaps_n; ++h) {
+    std::vector<usize> in_heap;
+    bool has_tiled = false;
+    for (usize i = 0; i < n; ++i) {
+      if (ones[i].heap == h) {
+        in_heap.push_back(i);
+        if (ones[i].tiled) has_tiled = true;
+      }
+    }
+    if (!has_tiled) {
+      const usize m = in_heap.size();
+      Heap sub;
+      sub.items.resize(m);
+      sub.conflict = BitMatrix(m);
+      u64 alignment = 0;
+      for (usize a = 0; a < m; ++a) {
+        sub.items[a] = Item{ones[in_heap[a]].size, ones[in_heap[a]].alignment};
+        alignment = std::max(alignment, ones[in_heap[a]].alignment);
+        for (usize b = 0; b < m; ++b)
+          if (a != b && !sharing.shares.test(in_heap[a], in_heap[b])) sub.conflict.set(a, b);
+      }
+      const auto bytes = [&](u64 top) {
+        return next_multiple_of(next_multiple_of(std::max<u64>(top, kPage), kPage), m == 0 ? kPage : alignment);
+      };
+      std::vector<u64> at(m, 0);
+      u64 top = 0;
+      if (placer == Placer::Reference) {
+        const std::vector<u32> by_size = ordered(m, [&](u32 i) { return ~sub.items[i].size; });
+        top = eval_order<FitMode::FirstFit>(sub, by_size, at);
+      } else {
+        HeapLayout l = place_heap(sub);
+        const bool smaller = bytes(l.top) < bytes(l.reference);
+        top = smaller ? l.top : l.reference;
+        at = smaller ? std::move(l.at) : std::move(l.reference_at);
+      }
+      for (usize a = 0; a < m; ++a) ones[in_heap[a]].offset = at[a];
+      out.heaps.emplace_back(bytes(top), m == 0 ? kPage : alignment);
+      continue;
+    }
+
+    std::map<std::array<usize, 2>, std::vector<usize>> over;
+    std::vector<usize> wholes;
+    for (const usize i : in_heap) {
+      if (ones[i].tiled) {
+        for (const auto& [vt, pg] : sharing.virtual_pages[i]) {
+          (void)vt;
+          std::vector<usize>& list = over[pg];
+          if (std::find(list.begin(), list.end(), i) == list.end()) list.push_back(i);
+        }
+      } else {
+        wholes.push_back(i);
+      }
+    }
+    const std::vector<usize> wholes_addr = wholes;
+    std::stable_sort(wholes.begin(), wholes.end(), [&](usize a, usize b) { return ones[a].size > ones[b].size; });
+
+    std::vector<std::vector<usize>> on;
+    std::map<std::array<usize, 2>, u32> page_to_tile;
+    const auto contains = [](const std::vector<usize>& there, usize m) {
+      return std::find(there.begin(), there.end(), m) != there.end();
+    };
+    const auto fits = [&](const std::vector<usize>& there, usize m) {
+      return std::all_of(there.begin(), there.end(), [&](usize j) { return j == m || sharing.shares.test(m, j); });
+    };
+
+    for (const usize i : wholes) {
+      const usize count = static_cast<usize>(std::max<u64>((ones[i].size + kPage - 1) / kPage, 1));
+      const usize step = static_cast<usize>(std::max<u64>(ones[i].alignment / kPage, 1));
+      usize at = 0;
+      for (;; at += step) {
+        bool ok = true;
+        for (usize k = 0; k < count; ++k) {
+          if (at + k < on.size() && !fits(on[at + k], i)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) break;
+      }
+      if (on.size() < at + count) on.resize(at + count);
+      const auto& uniq = sharing.unique_pages[i];
+      for (usize k = 0; k < count; ++k) {
+        on[at + k].push_back(i);
+        if (k < uniq.size() && !page_to_tile.contains(uniq[k])) {
+          const auto it = over.find(uniq[k]);
+          if (it == over.end()) {
+            page_to_tile[uniq[k]] = static_cast<u32>(at + k);
+          } else if (std::all_of(it->second.begin(), it->second.end(),
+                                 [&](usize m) { return !contains(on[at + k], m) && fits(on[at + k], m); })) {
+            page_to_tile[uniq[k]] = static_cast<u32>(at + k);
+            for (const usize m : it->second) on[at + k].push_back(m);
+          }
+        }
+      }
+      ones[i].offset = static_cast<u64>(at) * kPage;
+    }
+
+    for (const auto& [pg, members_on_pg] : over) {
+      if (page_to_tile.contains(pg)) continue;
+      usize chosen = on.size();
+      for (usize t = 0; t < on.size(); ++t) {
+        if (std::all_of(members_on_pg.begin(), members_on_pg.end(),
+                        [&](usize m) { return !contains(on[t], m) && fits(on[t], m); })) {
+          chosen = t;
+          break;
+        }
+      }
+      if (chosen == on.size()) on.emplace_back();
+      page_to_tile[pg] = static_cast<u32>(chosen);
+      for (const usize m : members_on_pg) on[chosen].push_back(m);
+    }
+
+    u64 alignment = kPage;
+    for (const usize i : wholes) alignment = std::max(alignment, ones[i].alignment);
+    u64 heap_bytes = next_multiple_of(std::max<u64>(static_cast<u64>(on.size()) * kPage, kPage), alignment);
+
+    if (placer == Placer::Smallest && wholes_addr.size() >= 2 &&
+        std::all_of(wholes_addr.begin(), wholes_addr.end(),
+                    [&](usize i) { return ones[i].alignment >= kPage && ones[i].alignment % kPage == 0; })) {
+      const usize mw = wholes_addr.size();
+      Heap wh;
+      wh.items.resize(mw);
+      wh.conflict = BitMatrix(mw);
+      for (usize a = 0; a < mw; ++a) {
+        const usize ia = wholes_addr[a];
+        const u64 pages_n = std::max<u64>((ones[ia].size + kPage - 1) / kPage, 1);
+        wh.items[a] = Item{pages_n * kPage, ones[ia].alignment};
+        for (usize b = 0; b < mw; ++b)
+          if (a != b && !sharing.shares.test(ia, wholes_addr[b])) wh.conflict.set(a, b);
+      }
+      const HeapLayout wl = place_heap(wh);
+      if (wl.top < wl.reference) {
+        std::vector<std::vector<usize>> cand_on;
+        std::map<std::array<usize, 2>, u32> cand_page_to_tile;
+        for (usize a = 0; a < mw; ++a) {
+          const usize ia = wholes_addr[a];
+          const usize at_tile = static_cast<usize>(wl.at[a] / kPage);
+          const usize count = static_cast<usize>(wh.items[a].size / kPage);
+          if (cand_on.size() < at_tile + count) cand_on.resize(at_tile + count);
+          for (usize k = 0; k < count; ++k) cand_on[at_tile + k].push_back(ia);
+        }
+        for (const auto& [pg, members_on_pg] : over) {
+          usize chosen = cand_on.size();
+          for (usize t = 0; t < cand_on.size(); ++t) {
+            if (std::all_of(members_on_pg.begin(), members_on_pg.end(),
+                            [&](usize m) { return !contains(cand_on[t], m) && fits(cand_on[t], m); })) {
+              chosen = t;
+              break;
+            }
+          }
+          if (chosen == cand_on.size()) cand_on.emplace_back();
+          cand_page_to_tile[pg] = static_cast<u32>(chosen);
+          for (const usize m : members_on_pg) cand_on[chosen].push_back(m);
+        }
+        const u64 cand_bytes =
+            next_multiple_of(std::max<u64>(static_cast<u64>(cand_on.size()) * kPage, kPage), alignment);
+        if (cand_bytes < heap_bytes) {
+          for (usize a = 0; a < mw; ++a) ones[wholes_addr[a]].offset = wl.at[a];
+          page_to_tile = std::move(cand_page_to_tile);
+          heap_bytes = cand_bytes;
+        }
+      }
+    }
+
+    for (const usize i : in_heap) {
+      if (!ones[i].tiled) continue;
+      std::vector<TileMapping> mappings;
+      mappings.reserve(sharing.virtual_pages[i].size());
+      for (const auto& [vt, pg] : sharing.virtual_pages[i]) {
+        mappings.push_back(TileMapping{vt, page_to_tile[pg]});
+      }
+      ones[i].runs = coalesce_tile_runs(mappings);
+      ones[i].offset = 0;
+    }
+
+    out.heaps.emplace_back(heap_bytes, alignment);
+  }
+
+  out.ones = std::move(ones);
+  return out;
+}
+
+TiledStats tiled_stats() noexcept {
+  return TiledStats{
+      g_tiled_layouts.load(std::memory_order_relaxed),      g_tiled_buffers.load(std::memory_order_relaxed),
+      g_tiled_update_calls.load(std::memory_order_relaxed), g_tiled_coalesced_runs.load(std::memory_order_relaxed),
+      g_tiled_mapped_tiles.load(std::memory_order_relaxed),
+  };
+}
+
+void set_tiled_tier_override(std::optional<u32> tier) noexcept {
+  if (tier) {
+    g_tier_override.store(*tier, std::memory_order_release);
+    g_has_tier_override.store(true, std::memory_order_release);
+  } else {
+    g_has_tier_override.store(false, std::memory_order_release);
+    g_tier_override.store(0, std::memory_order_release);
+  }
+}
+
 std::array<u64, kCounts> counts() noexcept {
   std::array<u64, kCounts> c{};
   for (usize i = 0; i < kCounts; ++i) c[i] = g_count[i].load(std::memory_order_relaxed);
@@ -748,10 +1189,29 @@ std::array<u64, 3> last() noexcept {
 }
 
 void reset() {
-  const std::lock_guard guard(g_mu);
-  g_state.reset();
-  for (auto& c : g_count) c.store(0, std::memory_order_relaxed);
-  for (auto& c : g_last) c.store(0, std::memory_order_relaxed);
+  {
+    const std::lock_guard guard(g_mu);
+    g_state.reset();
+    for (auto& c : g_count) c.store(0, std::memory_order_relaxed);
+    for (auto& c : g_last) c.store(0, std::memory_order_relaxed);
+  }
+  {
+    const std::lock_guard lock(g_switch_mu);
+    g_tiled_switch.store(0, std::memory_order_release);
+  }
+  set_tiled_tier_override(std::nullopt);
+  g_tiled_layouts.store(0, std::memory_order_relaxed);
+  g_tiled_buffers.store(0, std::memory_order_relaxed);
+  g_tiled_update_calls.store(0, std::memory_order_relaxed);
+  g_tiled_coalesced_runs.store(0, std::memory_order_relaxed);
+  g_tiled_mapped_tiles.store(0, std::memory_order_relaxed);
+  t_pending_tiled = {};
+  std::vector<PendingMapping> dropped;
+  {
+    const std::lock_guard lock(g_mappings_mu);
+    g_mappings_due.store(false, std::memory_order_release);
+    dropped.swap(g_pending_mappings);
+  }
 }
 
 }  // namespace detail
@@ -774,6 +1234,7 @@ void gone(usize object, usize address) {
 }
 
 std::optional<Placed> texture(usize address, const D3D12_RESOURCE_DESC& desc) {
+  t_pending_tiled = {};
   const std::optional<Placed> found = place(address, desc);
   if (found) g_count[kPlacedTextures].fetch_add(1, std::memory_order_relaxed);
   return found;
@@ -782,12 +1243,139 @@ std::optional<Placed> texture(usize address, const D3D12_RESOURCE_DESC& desc) {
 std::optional<Placed> buffer(usize address, u64 size) {
   D3D12_RESOURCE_DESC desc;
   buffer_desc(size, &desc);
-  const std::optional<Placed> found = place(address, desc);
-  if (found) g_count[kPlacedBuffers].fetch_add(1, std::memory_order_relaxed);
-  return found;
+  std::optional<FoundPlace> found = find_place(address, desc);
+  if (!found) {
+    t_pending_tiled = {};
+    return std::nullopt;
+  }
+  g_count[kPlacedBuffers].fetch_add(1, std::memory_order_relaxed);
+  if (found->tiled) {
+    t_pending_tiled = PendingTiledTicket{true, found->heap, size, std::move(found->runs)};
+  } else {
+    t_pending_tiled = {};
+  }
+  return Placed{found->heap, found->offset};
 }
 
-void refused() noexcept { g_count[kRefused].fetch_add(1, std::memory_order_relaxed); }
+bool tiled_enabled() {
+  if (const u8 v = g_tiled_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::lock_guard lock(g_switch_mu);
+  if (const u8 v = g_tiled_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::optional<std::string> raw = neo::neo_calls().var != nullptr
+                                             ? neo::neo_calls().var("LARP_NEO_TILED_POOLHEAP")
+                                             : env::var(L"LARP_NEO_TILED_POOLHEAP");
+  const bool on = neo::asked_on(raw ? std::optional<std::string_view>(*raw) : std::nullopt);
+  neo::say(Level::Info, kModule,
+           std::format("neo: 64 KiB tiled alias-pool buffers (LARP_NEO_TILED_POOLHEAP, off unless 1) on={}", on));
+  g_tiled_switch.store(on ? 2 : 1, std::memory_order_release);
+  return on;
+}
+
+ID3D12Resource* create_buffer(usize address, u64 size, ID3D12CommandQueue* queue) {
+  D3D12_RESOURCE_DESC desc;
+  buffer_desc(size, &desc);
+  t_pending_tiled = {};
+  std::optional<FoundPlace> found = find_place(address, desc);
+  if (!found) return nullptr;
+  ID3D12Heap* const heap = found->heap;
+  ID3D12Device* const host = g_hooks.host_device != nullptr ? g_hooks.host_device() : nullptr;
+  if (host == nullptr) {
+    heap->Release();
+    refused();
+    return nullptr;
+  }
+  ID3D12Resource* res = nullptr;
+  if (found->tiled) {
+    if (queue == nullptr) {
+      heap->Release();
+      refused();
+      return nullptr;
+    }
+    const HRESULT hr = host->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&res));
+    if (FAILED(hr) || res == nullptr || !runs_fit_resource(host, res, found->runs) || !hold(res, heap)) {
+      if (res != nullptr) res->Release();
+      heap->Release();
+      refused();
+      return nullptr;
+    }
+    apply_tile_runs(queue, res, heap, found->runs);
+    g_count[kPlacedBuffers].fetch_add(1, std::memory_order_relaxed);
+    g_tiled_buffers.fetch_add(1, std::memory_order_relaxed);
+    heap->Release();
+    return res;
+  }
+  const HRESULT hr = host->CreatePlacedResource(heap, found->offset, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&res));
+  if (FAILED(hr) || res == nullptr || !hold(res, heap)) {
+    if (res != nullptr) res->Release();
+    heap->Release();
+    refused();
+    return nullptr;
+  }
+  g_count[kPlacedBuffers].fetch_add(1, std::memory_order_relaxed);
+  heap->Release();
+  return res;
+}
+
+bool has_pending_tiled_buffer(ID3D12Heap* heap, u64 offset, u64 size) noexcept {
+  return offset == 0 && t_pending_tiled.active && t_pending_tiled.heap == heap && t_pending_tiled.size == size;
+}
+
+ID3D12Resource* create_pending_tiled_buffer(ID3D12Device* device, ID3D12Heap* heap, u64 size) {
+  const bool match = has_pending_tiled_buffer(heap, 0, size);
+  std::vector<TileRun> runs = match ? std::move(t_pending_tiled.runs) : std::vector<TileRun>{};
+  t_pending_tiled = {};
+  if (!match || device == nullptr) return nullptr;
+
+  D3D12_RESOURCE_DESC desc;
+  buffer_desc(size, &desc);
+  ID3D12Resource* res = nullptr;
+  HRESULT hr = E_FAIL;
+#ifdef __ID3D12Device10_INTERFACE_DEFINED__
+  ID3D12Device10* d10 = nullptr;
+  if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12Device10), reinterpret_cast<void**>(&d10))) && d10 != nullptr) {
+    hr = d10->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0, nullptr,
+                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&res));
+    d10->Release();
+  } else
+#endif
+  {
+    hr = device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                        reinterpret_cast<void**>(&res));
+  }
+  if (FAILED(hr) || res == nullptr || !runs_fit_resource(device, res, runs) || !hold(res, heap)) {
+    if (res != nullptr) res->Release();
+    return nullptr;
+  }
+  {
+    const std::lock_guard lock(g_mappings_mu);
+    g_pending_mappings.emplace_back(res, heap, std::move(runs));
+    g_mappings_due.store(true, std::memory_order_release);
+  }
+  g_tiled_buffers.fetch_add(1, std::memory_order_relaxed);
+  return res;
+}
+
+bool has_pending_tile_mappings() noexcept { return g_mappings_due.load(std::memory_order_acquire); }
+
+void flush_tile_mappings(ID3D12CommandQueue* queue) {
+  if (queue == nullptr || !g_mappings_due.load(std::memory_order_acquire)) return;
+  std::vector<PendingMapping> batch;
+  {
+    const std::lock_guard lock(g_mappings_mu);
+    batch.swap(g_pending_mappings);
+    g_mappings_due.store(false, std::memory_order_release);
+  }
+  for (const PendingMapping& m : batch) {
+    apply_tile_runs(queue, m.resource(), m.heap(), m.runs());
+  }
+}
+
+void refused() noexcept {
+  t_pending_tiled = {};
+  g_count[kRefused].fetch_add(1, std::memory_order_relaxed);
+}
 
 bool hold(ID3D12Resource* resource, ID3D12Heap* heap) {
   // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}

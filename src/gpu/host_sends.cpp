@@ -1,4 +1,3 @@
-#include "larp/gpu/scatter.h"
 // host.rs's sends ahead of a submission (gpu-host-15b1; host.rs 8041-8528, 8901-8923). See host_sends.h.
 #include "larp/gpu/host_sends.h"
 
@@ -10,13 +9,15 @@
 #include <utility>
 
 #include "larp/gpu/allocators.h"
+#include "larp/gpu/async_route.h"
 #include "larp/gpu/cardzones.h"
 #include "larp/gpu/host_copies.h"
 #include "larp/gpu/host_relay.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/host_retire.h"
+#include "larp/gpu/poolheap.h"
 #include "larp/gpu/queues.h"
-#include "larp/gpu/async_route.h"
+#include "larp/gpu/scatter.h"
 #include "larp/gpu/submitzones.h"
 #ifdef _WIN32
 #include "larp/gpu/scatter_win.h"
@@ -146,7 +147,7 @@ void small_and_heap_send(Host& host, u64 number) {
   if (c().heap_queued()) heap = c().heap_take(number);
   const usize total = pieces.size() + up.size() + (heap ? heap->first.size() : 0);
   if (total > 0) {
-    if (!pieces.empty()) {
+    if (!pieces.empty() || (!up.empty() && poolheap::has_pending_tile_mappings())) {
       c().sparse_send();
       c().copies_behind_tiles(host);
     }
@@ -207,6 +208,7 @@ void small_and_heap_send(Host& host, u64 number) {
     }
   }
   if (owned.empty()) return;
+  if (poolheap::has_pending_tile_mappings()) c().sparse_send();
   std::optional<Small> sent = readback_up(host, owned);
   if (!sent) return;
   std::vector<SendRef> held;
@@ -233,6 +235,10 @@ void small_send(Host& host, u64 number) {
   std::vector<shadow::OwnedSend> up;
   for (shadow::OwnedSend& send : all) (c().copy_readback(send.copy) ? owned : up).push_back(std::move(send));
   if (!up.empty()) {
+    if (poolheap::has_pending_tile_mappings()) {
+      c().sparse_send();
+      c().copies_behind_tiles(host);
+    }
     std::vector<CopyUp> copies;
     copies.reserve(up.size());
     for (const shadow::OwnedSend& send : up) {
@@ -258,6 +264,7 @@ void small_send(Host& host, u64 number) {
     }
   }
   if (owned.empty()) return;
+  if (poolheap::has_pending_tile_mappings()) c().sparse_send();
   std::optional<Small> sent = readback_up(host, owned);
   if (!sent) return;
   std::vector<SendRef> held;
@@ -318,8 +325,7 @@ void copy_send(Host& host, u64 number, std::span<const CopyUp> copies) {
 
 void copy_send_refs(Host& host, u64 number, std::span<const CopyRef> copies) {
   if (copies.empty()) return;
-  if (scatter::enabled() && copies.size() > 64 && copies.size() <= 65535 &&
-      copies.front().class_ == CopyClass::Heap) {
+  if (scatter::enabled() && copies.size() > 64 && copies.size() <= 65535 && copies.front().class_ == CopyClass::Heap) {
     std::vector<CopyRef> gpu, native;
     if (scatter::split(copies, gpu, native) && std::ranges::all_of(copies, [&](const CopyRef& x) {
           return x.class_ == CopyClass::Heap && x.to == copies.front().to && x.from != x.to;
