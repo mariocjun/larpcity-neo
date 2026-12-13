@@ -619,11 +619,15 @@ std::shared_ptr<Hosted> Hosted::moved(ID3D12Resource* texture, u64 bytes) const 
   h->kind_ = kind_;
   h->rest_ = rest_;
   h->heap_.store(heap_id, kRelaxed);
+  std::call_once(h->once_, [] {});
   h->state_.store(2, std::memory_order_release);
   return h;
 }
 
 ID3D12Resource* Hosted::texture(Maker by) {
+  if (const u32 settled = state_.load(std::memory_order_acquire); settled != 0) {
+    return settled == 2 ? texture_ : nullptr;
+  }
   std::call_once(once_, [&] {
     u32 state = 1;
     ID3D12Device* const dev = device();

@@ -556,7 +556,54 @@ TEST(gpu_mips_compaction_wanted_packed_witnesses_and_compact_guard) {
     REQUIRE(moved.has_value() && moved->first != nullptr && moved->second > 0);
     CK(th::heap_of(moved->first) == heap_a);
 
-    moved->first->Release();
+    // Regression test for mips_send consumer path: Hosted::moved() wraps an already-allocated
+    // D3D12 placed texture, so calling Hosted::texture(Maker::Drain) MUST NOT fire once_ again.
+    static u32 s_extra_allocs = 0;
+    static u32 s_retired_relocated = 0;
+    static ID3D12Resource* s_expected_relocated = nullptr;
+    s_extra_allocs = 0;
+    s_retired_relocated = 0;
+    s_expected_relocated = moved->first;
+    rs::ResourceHooks rh;
+    rh.host_device = [] { return g_device; };
+    rh.texheap_texture = [](const rs::ResourceDesc* desc, u32 state) -> ID3D12Resource* {
+      ++s_extra_allocs;
+      D3D12_HEAP_PROPERTIES heap{};
+      heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+      ID3D12Resource* made = nullptr;
+      const HRESULT hr = g_device->CreateCommittedResource(
+          &heap, D3D12_HEAP_FLAG_NONE, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc),
+          static_cast<D3D12_RESOURCE_STATES>(state), nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&made));
+      return SUCCEEDED(hr) ? made : nullptr;
+    };
+    rs::set_resource_hooks(rh);
+    tx::TexeventsHooks txh;
+    txh.host_device = [] { return g_device; };
+    txh.host_retire = [](ID3D12Resource* tex) {
+      if (tex == s_expected_relocated) ++s_retired_relocated;
+      tex->Release();
+    };
+    tx::set_texevents_hooks(txh);
+
+    const rs::Words key = rs::placed_desc_key(tex2d(2048, 2048, 28, 1));
+    const auto shape = tx::handle_shape(key, 0);
+    REQUIRE(shape != nullptr);
+    const auto base_hosted = tx::Hosted::for_handle(*shape);
+    REQUIRE(base_hosted != nullptr);
+    {
+      auto next_hosted = base_hosted->moved(s_expected_relocated, moved->second);
+      REQUIRE(next_hosted != nullptr);
+      CK(next_hosted->made() == s_expected_relocated);
+      ID3D12Resource* const drained_tex = next_hosted->texture(tx::Maker::Drain);
+      CK(drained_tex == s_expected_relocated);
+      CK(s_extra_allocs == 0);
+      CK(next_hosted->made() == s_expected_relocated);
+      CK(next_hosted->bytes() == moved->second);
+      CK(!next_hosted->unmade());
+    }
+    CK(s_retired_relocated == 1);
+    without_host();
+
     b_tex->Release();
     for (ID3D12Resource* t : fill_a) t->Release();
     th::set_texheap_hooks(saved_th);
