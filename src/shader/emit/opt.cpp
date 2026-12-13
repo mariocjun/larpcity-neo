@@ -50,12 +50,13 @@
 // and leaves it as far as the passes came.
 #include "larp/shader/emit/amd_compat.h"
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
 #include <string_view>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -73,12 +74,51 @@ static_assert(opt::kDead == kOptDead && opt::kFold == kOptFold && opt::kReuse ==
               opt::kFacts == kOptFacts && opt::kLoads == kOptLoads && opt::kFixed == kOptFixed &&
               opt::kFirst == kOptFirst && opt::kAll == kOptAll);
 
+namespace opt {
+// Pass bit past kAll (127) enabling the Order-Theory RelMask (F4 x S3 x U3)
+// product lattice and IntRange/FloatRange value-range narrowing in kFacts.
+inline constexpr u32 kRelMask = 128;
+
+void set_extra_passes_for_test(u32 extra) noexcept;
+[[nodiscard]] u64 take_facts_cmp_folds_for_test() noexcept;
+
+namespace {
+thread_local u32 g_extra_passes_for_test = 0;
+thread_local u64 g_facts_cmp_folds_for_test = 0;
+
+[[nodiscard]] u32 env_relmask_pass() noexcept {
+  static const u32 bit = []() noexcept -> u32 {
+    const char* raw = std::getenv("LARP_SHADER_RELMASK");  // NOLINT(concurrency-mt-unsafe)
+    if (raw == nullptr) return 0;
+    std::string_view s(raw);
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+      s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+      s.remove_suffix(1);
+    }
+    return s == "1" ? kRelMask : 0;
+  }();
+  return bit;
+}
+}  // namespace
+
+void set_extra_passes_for_test(u32 extra) noexcept { g_extra_passes_for_test = extra; }
+
+u64 take_facts_cmp_folds_for_test() noexcept {
+  const u64 n = g_facts_cmp_folds_for_test;
+  g_facts_cmp_folds_for_test = 0;
+  return n;
+}
+}  // namespace opt
+
 namespace {
 using opt::kDead;
 using opt::kFacts;
 using opt::kFixed;
 using opt::kFold;
 using opt::kLoads;
+using opt::kRelMask;
 using opt::kReuse;
 using opt::Usage;
 
@@ -367,18 +407,6 @@ constexpr u8 opposite(u8 p) noexcept {
   }
 }
 
-using CompareKey = std::tuple<u8, V, V>;
-
-// What holds in the block being walked: values that are a known bit there
-// (by instruction: 0 unknown, 1 false, 2 true), and comparisons (by their
-// operands) with a known outcome, backed by flat undo stacks.
-struct Facts {
-  std::vector<u8> bits;
-  std::vector<u32> bits_undo;
-  std::map<CompareKey, bool> compares;
-  std::vector<CompareKey> compares_undo;
-};
-
 constexpr u64 mask(u32 bits) noexcept { return bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1; }
 
 // `x` of `bits` bits as a signed number.
@@ -387,6 +415,953 @@ constexpr i64 signed_of(u32 bits, u64 x) noexcept {
   if (bits < 64 && ((x >> ((bits - 1) & 63)) & 1) != 0) return static_cast<i64>(x | ~mask(bits));
   return static_cast<i64>(x);
 }
+
+// 10-bit Order-Theory product lattice RelMask = F4 x S3 x U3:
+// - F4 (bits 0..3): exact IEEE-754 float partition {OEQ=1, OGT=2, OLT=4, UNO=8}
+//   preserving NaN unordered outcomes and -0.0 == +0.0.
+// - S3 (bits 4..6): signed integer partition {SEQ=1<<4, SGT=1<<5, SLT=1<<6}.
+// - U3 (bits 7..9): unsigned integer partition {UEQ=1<<7, UGT=1<<8, ULT=1<<9},
+//   coupled with S3 by equality/disequality reduced-product normalization.
+inline constexpr u16 kFOeq = 1u << 0;
+inline constexpr u16 kFOgt = 1u << 1;
+inline constexpr u16 kFOlt = 1u << 2;
+inline constexpr u16 kFUno = 1u << 3;
+inline constexpr u16 kFTop = 0x00Fu;
+
+inline constexpr u16 kSEq = 1u << 4;
+inline constexpr u16 kSGt = 1u << 5;
+inline constexpr u16 kSLt = 1u << 6;
+inline constexpr u16 kSTop = 0x070u;
+
+inline constexpr u16 kUEq = 1u << 7;
+inline constexpr u16 kUGt = 1u << 8;
+inline constexpr u16 kULt = 1u << 9;
+inline constexpr u16 kUTop = 0x380u;
+
+inline constexpr u16 kRelTop = kFTop | kSTop | kUTop;
+inline constexpr u16 kRelSelf = (kFOeq | kFUno) | kSEq | kUEq;
+
+constexpr u8 pred_slot(u8 p) noexcept {
+  return p <= pred::kTrue ? p : (p >= pred::kEq && p <= pred::kSle ? static_cast<u8>(p - 16u) : 31u);
+}
+
+constexpr u16 pred_domain(u8 p) noexcept {
+  if (p <= pred::kTrue) return kFTop;
+  if (p >= pred::kEq && p <= pred::kIule) return kUTop;
+  if (p >= pred::kSgt && p <= pred::kSle) return kSTop;
+  return 0u;
+}
+
+// Galois reduced-product normalizer coupling S3 and U3 on equality/disequality.
+constexpr u16 sync_relmask(u16 rel) noexcept {
+  if ((rel & kSEq) == 0 || (rel & kUEq) == 0) rel = static_cast<u16>(rel & ~(kSEq | kUEq));
+  if ((rel & (kSGt | kSLt)) == 0 || (rel & (kUGt | kULt)) == 0) {
+    rel = static_cast<u16>(rel & ~(kSGt | kSLt | kUGt | kULt));
+  }
+  return rel;
+}
+
+struct RelMaskTables {
+  u16 implies[32][2]{};
+  u16 flip[1024]{};
+};
+
+consteval RelMaskTables make_relmask_tables() {
+  RelMaskTables out{};
+  for (usize i = 0; i < 32; ++i) {
+    out.implies[i][0] = kRelTop;
+    out.implies[i][1] = kRelTop;
+  }
+  for (u8 p = 0; p <= pred::kTrue; ++p) {
+    const u16 f_true = static_cast<u16>(p & kFTop);
+    const u16 f_false = static_cast<u16>((~f_true) & kFTop);
+    out.implies[p][1] = static_cast<u16>(f_true | kSTop | kUTop);
+    out.implies[p][0] = static_cast<u16>(f_false | kSTop | kUTop);
+  }
+  auto set_icmp = [&](u8 p, u16 s_true, u16 u_true) {
+    const u8 slot = pred_slot(p);
+    const u16 s_false = s_true == kSTop ? kSTop : static_cast<u16>((~s_true) & kSTop);
+    const u16 u_false = u_true == kUTop ? kUTop : static_cast<u16>((~u_true) & kUTop);
+    out.implies[slot][1] = sync_relmask(static_cast<u16>(kFTop | s_true | u_true));
+    out.implies[slot][0] = sync_relmask(static_cast<u16>(kFTop | s_false | u_false));
+  };
+  set_icmp(pred::kEq, kSEq, kUEq);
+  set_icmp(pred::kNe, kSGt | kSLt, kUGt | kULt);
+  set_icmp(pred::kIugt, kSTop, kUGt);
+  set_icmp(pred::kIuge, kSTop, kUEq | kUGt);
+  set_icmp(pred::kIult, kSTop, kULt);
+  set_icmp(pred::kIule, kSTop, kUEq | kULt);
+  set_icmp(pred::kSgt, kSGt, kUTop);
+  set_icmp(pred::kSge, kSEq | kSGt, kUTop);
+  set_icmp(pred::kSlt, kSLt, kUTop);
+  set_icmp(pred::kSle, kSEq | kSLt, kUTop);
+
+  constexpr u16 kKeep = kFOeq | kFUno | kSEq | kUEq;
+  constexpr u16 kGt = kFOgt | kSGt | kUGt;
+  constexpr u16 kLt = kFOlt | kSLt | kULt;
+  for (u16 rel = 0; rel < 1024; ++rel) {
+    out.flip[rel] = static_cast<u16>((rel & kKeep) | ((rel & kGt) << 1) | ((rel & kLt) >> 1));
+  }
+  return out;
+}
+
+inline constexpr RelMaskTables kRelTables = make_relmask_tables();
+inline constexpr auto& kPredImplies = kRelTables.implies;
+inline constexpr auto& kFlipRelMask = kRelTables.flip;
+
+constexpr std::optional<bool> eval_pred(u16 rel_mask, u8 p) noexcept {
+  const u16 dom = pred_domain(p);
+  if (dom == 0) return std::nullopt;
+  const u16 sub = static_cast<u16>(rel_mask & dom);
+  if (sub == 0) return std::nullopt;
+  const u16 true_mask = static_cast<u16>(kPredImplies[pred_slot(p)][1] & dom);
+  if ((sub & static_cast<u16>(~true_mask)) == 0) return true;
+  if ((sub & true_mask) == 0) return false;
+  return std::nullopt;
+}
+
+struct IntRange {
+  u32 bits = 0;
+  bool empty = false;
+  i64 smin = 0;
+  i64 smax = -1;
+  u64 umin = 1;
+  u64 umax = 0;
+
+  static constexpr IntRange top(u32 w) noexcept {
+    if (w == 0 || w > 64) return {};
+    const u64 all = mask(w);
+    const u64 sign = u64{1} << (w - 1);
+    return {w, false, signed_of(w, sign), static_cast<i64>(all >> 1), 0, all};
+  }
+
+  friend constexpr bool operator==(const IntRange&, const IntRange&) = default;
+
+  constexpr void sync() noexcept {
+    if (empty || bits == 0) return;
+    if (smin > smax || umin > umax) {
+      empty = true;
+      return;
+    }
+    const u64 all = mask(bits);
+    const u64 sign = u64{1} << (bits - 1);
+    if (smin >= 0) {
+      umin = std::max(umin, static_cast<u64>(smin));
+      umax = std::min(umax, static_cast<u64>(smax));
+    } else if (smax < 0) {
+      umin = std::max(umin, static_cast<u64>(smin) & all);
+      umax = std::min(umax, static_cast<u64>(smax) & all);
+    }
+    if (umin > umax) {
+      empty = true;
+      return;
+    }
+    if (umax < sign) {
+      smin = std::max(smin, static_cast<i64>(umin));
+      smax = std::min(smax, static_cast<i64>(umax));
+    } else if (umin >= sign) {
+      smin = std::max(smin, signed_of(bits, umin));
+      smax = std::min(smax, signed_of(bits, umax));
+    }
+    if (smin > smax) empty = true;
+  }
+
+  constexpr void narrow(u16 rel, u64 raw_c) noexcept {
+    if (empty || bits == 0) return;
+    const u64 all = mask(bits);
+    const u64 uc = raw_c & all;
+    const i64 sc = signed_of(bits, uc);
+    const i64 s_lo = signed_of(bits, u64{1} << (bits - 1));
+    const i64 s_hi = static_cast<i64>(all >> 1);
+    const u16 s_rel = static_cast<u16>(rel & kSTop);
+    const u16 u_rel = static_cast<u16>(rel & kUTop);
+    if (s_rel == 0 || u_rel == 0) {
+      empty = true;
+      return;
+    }
+    if (s_rel == kSEq || u_rel == kUEq) {
+      if (uc < umin || uc > umax || sc < smin || sc > smax) {
+        empty = true;
+      } else {
+        umin = umax = uc;
+        smin = smax = sc;
+      }
+      return;
+    }
+    if ((u_rel & kULt) == 0) {
+      if ((u_rel & kUEq) == 0) {
+        if (uc == all) {
+          empty = true;
+          return;
+        }
+        umin = std::max(umin, uc + 1);
+      } else {
+        umin = std::max(umin, uc);
+      }
+    }
+    if ((u_rel & kUGt) == 0) {
+      if ((u_rel & kUEq) == 0) {
+        if (uc == 0) {
+          empty = true;
+          return;
+        }
+        umax = std::min(umax, uc - 1);
+      } else {
+        umax = std::min(umax, uc);
+      }
+    }
+    if ((u_rel & kUEq) == 0 && umin <= umax) {
+      if (umin == uc) {
+        if (umin == umax) {
+          empty = true;
+          return;
+        }
+        ++umin;
+      } else if (umax == uc) {
+        --umax;
+      }
+    }
+    if ((s_rel & kSLt) == 0) {
+      if ((s_rel & kSEq) == 0) {
+        if (sc == s_hi) {
+          empty = true;
+          return;
+        }
+        smin = std::max(smin, sc + 1);
+      } else {
+        smin = std::max(smin, sc);
+      }
+    }
+    if ((s_rel & kSGt) == 0) {
+      if ((s_rel & kSEq) == 0) {
+        if (sc == s_lo) {
+          empty = true;
+          return;
+        }
+        smax = std::min(smax, sc - 1);
+      } else {
+        smax = std::min(smax, sc);
+      }
+    }
+    if ((s_rel & kSEq) == 0 && smin <= smax) {
+      if (smin == sc) {
+        if (smin == smax) {
+          empty = true;
+          return;
+        }
+        ++smin;
+      } else if (smax == sc) {
+        --smax;
+      }
+    }
+    sync();
+  }
+
+  [[nodiscard]] constexpr u16 rel_with_const(u64 raw_c) const noexcept {
+    if (empty || bits == 0) return 0;
+    const u64 uc = raw_c & mask(bits);
+    const i64 sc = signed_of(bits, uc);
+    u16 rel = kFTop;
+    if (umin < uc) rel |= kULt;
+    if (umin <= uc && uc <= umax) rel |= kUEq;
+    if (umax > uc) rel |= kUGt;
+    if (smin < sc) rel |= kSLt;
+    if (smin <= sc && sc <= smax) rel |= kSEq;
+    if (smax > sc) rel |= kSGt;
+    return sync_relmask(rel);
+  }
+};
+
+constexpr u16 rel_between_int_ranges(const IntRange& rx, const IntRange& ry) noexcept {
+  if (rx.empty || ry.empty || rx.bits == 0 || rx.bits != ry.bits) return kRelTop;
+  u16 rel = kFTop;
+  if (rx.umin < ry.umax) rel |= kULt;
+  if (rx.umin <= ry.umax && ry.umin <= rx.umax) rel |= kUEq;
+  if (rx.umax > ry.umin) rel |= kUGt;
+  if (rx.smin < ry.smax) rel |= kSLt;
+  if (rx.smin <= ry.smax && ry.smin <= rx.smax) rel |= kSEq;
+  if (rx.smax > ry.smin) rel |= kSGt;
+  return sync_relmask(rel);
+}
+
+// Ordered non-NaN interval + NaN/ordered feasibility flags. Only folds boolean
+// FCmp outcomes: a float variable narrowed to [0.0, 0.0] is never replaced by
+// +0.0f because it may hold -0.0f.
+struct FloatRange {
+  bool can_nan = true;
+  bool can_ord = true;
+  bool lo_strict = false;
+  bool hi_strict = false;
+  f32 lo = -std::numeric_limits<f32>::infinity();
+  f32 hi = std::numeric_limits<f32>::infinity();
+
+  constexpr void narrow_self(u16 rel) noexcept {
+    const u16 f = static_cast<u16>(rel & kFTop);
+    if ((f & kFUno) == 0) can_nan = false;
+    if ((f & kFOeq) == 0) can_ord = false;
+  }
+
+  constexpr void narrow(u16 rel, u32 raw_c_bits) noexcept {
+    if (!can_nan && !can_ord) return;
+    const u16 f = static_cast<u16>(rel & kFTop);
+    if (f == 0) {
+      can_nan = false;
+      can_ord = false;
+      return;
+    }
+    const bool c_is_nan = ((raw_c_bits & 0x7f80'0000u) == 0x7f80'0000u) && ((raw_c_bits & 0x007f'ffffu) != 0);
+    if (c_is_nan) {
+      if ((f & kFUno) == 0) {
+        can_nan = false;
+        can_ord = false;
+      }
+      return;
+    }
+    const f32 raw_c = std::bit_cast<f32>(raw_c_bits);
+    const f32 c = (raw_c == 0.0f) ? 0.0f : raw_c;
+    if ((f & kFUno) == 0) can_nan = false;
+    const u16 ord = static_cast<u16>(f & (kFOeq | kFOgt | kFOlt));
+    if (ord == 0) {
+      can_ord = false;
+      return;
+    }
+    if (!can_ord) return;
+    if ((ord & kFOlt) == 0) {
+      const bool strict = (ord & kFOeq) == 0;
+      if (c > lo) {
+        lo = c;
+        lo_strict = strict;
+      } else if (c == lo && strict) {
+        lo_strict = true;
+      }
+    }
+    if ((ord & kFOgt) == 0) {
+      const bool strict = (ord & kFOeq) == 0;
+      if (c < hi) {
+        hi = c;
+        hi_strict = strict;
+      } else if (c == hi && strict) {
+        hi_strict = true;
+      }
+    }
+    if (ord == (kFOlt | kFOgt)) {
+      if (lo == c) lo_strict = true;
+      if (hi == c) hi_strict = true;
+    }
+    if (lo > hi || (lo == hi && (lo_strict || hi_strict))) can_ord = false;
+  }
+
+  [[nodiscard]] constexpr u16 rel_with_const(u32 raw_c_bits) const noexcept {
+    if (!can_nan && !can_ord) return 0;
+    const bool c_is_nan = ((raw_c_bits & 0x7f80'0000u) == 0x7f80'0000u) && ((raw_c_bits & 0x007f'ffffu) != 0);
+    if (c_is_nan) return static_cast<u16>(kFUno | kSTop | kUTop);
+    const f32 raw_c = std::bit_cast<f32>(raw_c_bits);
+    const f32 c = (raw_c == 0.0f) ? 0.0f : raw_c;
+    u16 f = 0;
+    if (can_nan) f |= kFUno;
+    if (can_ord) {
+      if (lo < c) f |= kFOlt;
+      if ((c > lo || (c == lo && !lo_strict)) && (c < hi || (c == hi && !hi_strict))) f |= kFOeq;
+      if (hi > c) f |= kFOgt;
+    }
+    return f == 0 ? 0 : static_cast<u16>(f | kSTop | kUTop);
+  }
+};
+
+constexpr u16 rel_between_float_ranges(const FloatRange& fx, const FloatRange& fy) noexcept {
+  if ((!fx.can_nan && !fx.can_ord) || (!fy.can_nan && !fy.can_ord)) return kRelTop;
+  u16 f = 0;
+  if (fx.can_nan || fy.can_nan) f |= kFUno;
+  if (fx.can_ord && fy.can_ord) {
+    if (fx.lo < fy.hi) f |= kFOlt;
+    const bool disjoint_lo = fx.hi < fy.lo || (fx.hi == fy.lo && (fx.hi_strict || fy.lo_strict));
+    const bool disjoint_hi = fy.hi < fx.lo || (fy.hi == fx.lo && (fy.hi_strict || fx.lo_strict));
+    if (!disjoint_lo && !disjoint_hi) f |= kFOeq;
+    if (fx.hi > fy.lo) f |= kFOgt;
+  }
+  return f == 0 ? 0 : static_cast<u16>(f | kSTop | kUTop);
+}
+
+consteval bool prove_relmask_soundness() {
+  constexpr u32 kFloats[16] = {
+      0x7fc0'0000u, 0xffc0'0000u, 0x7f80'0001u, 0xff80'0001u, 0xff80'0000u, 0xc120'0000u, 0xbf80'0000u, 0x8080'0000u,
+      0x8000'0001u, 0x8000'0000u, 0x0000'0000u, 0x0000'0001u, 0x0080'0000u, 0x3f80'0000u, 0x4120'0000u, 0x7f80'0000u,
+  };
+  constexpr u8 kInts[10] = {0, 1, 2, 64, 126, 127, 128, 129, 254, 255};
+
+  auto is_nan_bits = [](u32 b) constexpr { return ((b & 0x7f80'0000u) == 0x7f80'0000u) && ((b & 0x007f'ffffu) != 0); };
+  auto f4_atom = [&](u32 bx, u32 by) constexpr -> u16 {
+    if (is_nan_bits(bx) || is_nan_bits(by)) return kFUno;
+    const f32 x = std::bit_cast<f32>(bx);
+    const f32 y = std::bit_cast<f32>(by);
+    return x == y ? kFOeq : (x > y ? kFOgt : kFOlt);
+  };
+  auto su_atom = [](u8 ux, u8 uy) constexpr -> u16 {
+    const i8 sx = static_cast<i8>(ux);
+    const i8 sy = static_cast<i8>(uy);
+    return static_cast<u16>((sx == sy ? kSEq : (sx > sy ? kSGt : kSLt)) | (ux == uy ? kUEq : (ux > uy ? kUGt : kULt)));
+  };
+
+  for (u16 rel = 0; rel < 1024; ++rel) {
+    if (kFlipRelMask[kFlipRelMask[rel]] != rel) return false;
+  }
+
+  for (u16 f = 1; f <= kFTop; ++f) {
+    const u16 rel = static_cast<u16>(f | kSTop | kUTop);
+    for (u8 q = 0; q <= pred::kTrue; ++q) {
+      bool all_true = true, all_false = true;
+      for (u8 b = 0; b < 4; ++b) {
+        const u16 atom = static_cast<u16>(1u << b);
+        if ((f & atom) == 0) continue;
+        if ((q & atom) != 0)
+          all_false = false;
+        else
+          all_true = false;
+      }
+      const std::optional<bool> expected =
+          all_true ? std::optional<bool>(true) : (all_false ? std::optional<bool>(false) : std::nullopt);
+      if (eval_pred(rel, q) != expected) return false;
+    }
+  }
+
+  auto icmp_holds = [](u8 p, u16 atom) constexpr -> bool {
+    switch (p) {
+      case pred::kEq:
+        return (atom & kUEq) != 0;
+      case pred::kNe:
+        return (atom & (kUGt | kULt)) != 0;
+      case pred::kIugt:
+        return (atom & kUGt) != 0;
+      case pred::kIuge:
+        return (atom & (kUEq | kUGt)) != 0;
+      case pred::kIult:
+        return (atom & kULt) != 0;
+      case pred::kIule:
+        return (atom & (kUEq | kULt)) != 0;
+      case pred::kSgt:
+        return (atom & kSGt) != 0;
+      case pred::kSge:
+        return (atom & (kSEq | kSGt)) != 0;
+      case pred::kSlt:
+        return (atom & kSLt) != 0;
+      case pred::kSle:
+        return (atom & (kSEq | kSLt)) != 0;
+      default:
+        return false;
+    }
+  };
+  for (u16 su = 1; su < 64; ++su) {
+    const u16 rel = static_cast<u16>(kFTop | (su << 4));
+    for (u8 q = pred::kEq; q <= pred::kSle; ++q) {
+      const u16 dom = pred_domain(q);
+      if ((rel & dom) == 0) {
+        if (eval_pred(rel, q).has_value()) return false;
+        continue;
+      }
+      bool all_true = true, all_false = true;
+      for (u8 b = 4; b < 10; ++b) {
+        const u16 atom = static_cast<u16>(1u << b);
+        if ((atom & dom) == 0 || (rel & atom) == 0) continue;
+        if (icmp_holds(q, atom))
+          all_false = false;
+        else
+          all_true = false;
+      }
+      const std::optional<bool> expected =
+          all_true ? std::optional<bool>(true) : (all_false ? std::optional<bool>(false) : std::nullopt);
+      if (eval_pred(rel, q) != expected) return false;
+    }
+  }
+
+  u16 f_atoms[16][16]{};
+  for (int i = 0; i < 16; ++i) {
+    for (int j = 0; j < 16; ++j) f_atoms[i][j] = f4_atom(kFloats[i], kFloats[j]);
+  }
+  for (int i = 0; i < 16; ++i) {
+    for (int j = 0; j < 16; ++j) {
+      const u16 atom = f_atoms[i][j];
+      const u16 rev_atom = f_atoms[j][i];
+      for (u8 p = 0; p <= pred::kTrue; ++p) {
+        const bool actual = (p & atom) != 0;
+        for (const bool holds : {false, true}) {
+          const u16 imp = kPredImplies[p][holds ? 1 : 0];
+          if (((imp & atom) != 0) != (actual == holds)) return false;
+        }
+        u16 rel = kPredImplies[p][actual ? 1 : 0];
+        if (i == j) rel = static_cast<u16>(rel & kRelSelf);
+        if ((rel & atom) != atom) return false;
+        if (eval_pred(rel, p) != std::optional<bool>(actual)) return false;
+        if (eval_pred(rel, opposite(p)) != std::optional<bool>(!actual)) return false;
+        if ((kFlipRelMask[rel] & rev_atom) != rev_atom) return false;
+      }
+      const u16 m_le = kPredImplies[pred::kOle][(pred::kOle & atom) != 0 ? 1 : 0];
+      const u16 m_ge = kPredImplies[pred::kOge][(pred::kOge & atom) != 0 ? 1 : 0];
+      const u16 m_ord = kPredImplies[pred::kOrd][(pred::kOrd & atom) != 0 ? 1 : 0];
+      const u16 meet = sync_relmask(static_cast<u16>(m_le & m_ge & m_ord));
+      if ((meet & atom) != atom) return false;
+    }
+  }
+
+  u16 i_atoms[10][10]{};
+  for (int i = 0; i < 10; ++i) {
+    for (int j = 0; j < 10; ++j) i_atoms[i][j] = su_atom(kInts[i], kInts[j]);
+  }
+  for (int i = 0; i < 10; ++i) {
+    for (int j = 0; j < 10; ++j) {
+      const u16 atom = i_atoms[i][j];
+      const u16 rev_atom = i_atoms[j][i];
+      for (u8 p = pred::kEq; p <= pred::kSle; ++p) {
+        const bool actual = icmp_holds(p, atom);
+        for (const bool holds : {false, true}) {
+          const u16 imp = kPredImplies[pred_slot(p)][holds ? 1 : 0];
+          if (((imp & atom) == atom) != (actual == holds)) return false;
+        }
+        u16 rel = kPredImplies[pred_slot(p)][actual ? 1 : 0];
+        if (i == j) rel = sync_relmask(static_cast<u16>(rel & kRelSelf));
+        if ((rel & atom) != atom) return false;
+        if (eval_pred(rel, p) != std::optional<bool>(actual)) return false;
+        if (eval_pred(rel, opposite(p)) != std::optional<bool>(!actual)) return false;
+        if ((kFlipRelMask[rel] & rev_atom) != rev_atom) return false;
+      }
+      const u16 m_sle = kPredImplies[pred_slot(pred::kSle)][icmp_holds(pred::kSle, atom) ? 1 : 0];
+      const u16 m_sge = kPredImplies[pred_slot(pred::kSge)][icmp_holds(pred::kSge, atom) ? 1 : 0];
+      const u16 m_ule = kPredImplies[pred_slot(pred::kIule)][icmp_holds(pred::kIule, atom) ? 1 : 0];
+      const u16 m_uge = kPredImplies[pred_slot(pred::kIuge)][icmp_holds(pred::kIuge, atom) ? 1 : 0];
+      if ((sync_relmask(static_cast<u16>(m_sle & m_sge)) & atom) != atom) return false;
+      if ((sync_relmask(static_cast<u16>(m_ule & m_uge)) & atom) != atom) return false;
+    }
+  }
+  return true;
+}
+
+consteval bool prove_vrp_soundness() {
+  constexpr u32 kFloats[16] = {
+      0x7fc0'0000u, 0xffc0'0000u, 0x7f80'0001u, 0xff80'0001u, 0xff80'0000u, 0xc120'0000u, 0xbf80'0000u, 0x8080'0000u,
+      0x8000'0001u, 0x8000'0000u, 0x0000'0000u, 0x0000'0001u, 0x0080'0000u, 0x3f80'0000u, 0x4120'0000u, 0x7f80'0000u,
+  };
+  constexpr u8 kInts[10] = {0, 1, 2, 64, 126, 127, 128, 129, 254, 255};
+  auto is_nan_bits = [](u32 b) constexpr { return ((b & 0x7f80'0000u) == 0x7f80'0000u) && ((b & 0x007f'ffffu) != 0); };
+  auto f4_atom = [&](u32 bx, u32 by) constexpr -> u16 {
+    if (is_nan_bits(bx) || is_nan_bits(by)) return kFUno;
+    const f32 x = std::bit_cast<f32>(bx);
+    const f32 y = std::bit_cast<f32>(by);
+    return x == y ? kFOeq : (x > y ? kFOgt : kFOlt);
+  };
+  for (int i = 0; i < 16; ++i) {
+    for (int j = 0; j < 16; j += 2) {
+      const u16 atom = f4_atom(kFloats[i], kFloats[j]);
+      for (const u8 p :
+           {pred::kOeq, pred::kOgt, pred::kOge, pred::kOlt, pred::kOle, pred::kOne, pred::kUno, pred::kUle}) {
+        FloatRange fr{};
+        fr.narrow(kPredImplies[p][(p & atom) != 0 ? 1 : 0], kFloats[j]);
+        for (int k = 0; k < 16; k += 2) {
+          const u16 a_ik = f4_atom(kFloats[i], kFloats[k]);
+          if ((fr.rel_with_const(kFloats[k]) & a_ik) != a_ik) return false;
+        }
+      }
+    }
+  }
+  auto su_atom = [](u8 ux, u8 uy) constexpr -> u16 {
+    const i8 sx = static_cast<i8>(ux);
+    const i8 sy = static_cast<i8>(uy);
+    return static_cast<u16>((sx == sy ? kSEq : (sx > sy ? kSGt : kSLt)) | (ux == uy ? kUEq : (ux > uy ? kUGt : kULt)));
+  };
+  for (int i = 0; i < 10; ++i) {
+    for (int j = 0; j < 10; ++j) {
+      const u16 atom = su_atom(kInts[i], kInts[j]);
+      for (u8 p = pred::kEq; p <= pred::kSle; ++p) {
+        const bool actual = eval_pred(static_cast<u16>(kFTop | atom), p) == std::optional<bool>(true);
+        IntRange ir = IntRange::top(8);
+        ir.narrow(kPredImplies[pred_slot(p)][actual ? 1 : 0], kInts[j]);
+        for (int k = 0; k < 10; ++k) {
+          const u16 a_ik = su_atom(kInts[i], kInts[k]);
+          if ((ir.rel_with_const(kInts[k]) & a_ik) != a_ik) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+static_assert(prove_relmask_soundness());
+static_assert(prove_vrp_soundness());
+
+// Flat open-addressed table of known (pred, a, b) -> bool outcomes for the
+// default opposite-comparison path (zero RB-tree node allocations, reused
+// across blocks via backward-shift removal).
+struct OppositeEntry {
+  u64 hash = 0;
+  V a{};
+  V b{};
+  u8 pred = 0xFF;  // 0xFF = empty
+  u8 holds = 0;
+};
+
+struct OppositeUndo {
+  u64 hash = 0;
+  V a{};
+  V b{};
+  u8 pred = 0;
+};
+
+struct OppositeTable {
+  std::vector<OppositeEntry> slots;
+  usize len = 0;
+
+  [[nodiscard]] bool empty() const noexcept { return len == 0; }
+
+  static u64 hash_of(u8 p, V a, V b) noexcept {
+    Hasher h;
+    h.add(p);
+    h.add(a);
+    h.add(b);
+    return h.h;
+  }
+
+  void grow() {
+    const usize new_cap = std::max<usize>(slots.size() * 2, 32);
+    const usize wrap = new_cap - 1;
+    std::vector<OppositeEntry> grown(new_cap);
+    for (const OppositeEntry& cur : slots) {
+      if (cur.pred == 0xFF) continue;
+      usize idx = static_cast<usize>(cur.hash) & wrap;
+      while (grown[idx].pred != 0xFF) idx = (idx + 1) & wrap;
+      grown[idx] = cur;
+    }
+    slots = std::move(grown);
+  }
+
+  bool emplace(u8 p, V a, V b, bool holds, std::vector<OppositeUndo>& undo) {
+    const u64 hash = hash_of(p, a, b);
+    if (!slots.empty()) {
+      const usize wrap = slots.size() - 1;
+      usize idx = static_cast<usize>(hash) & wrap;
+      for (;;) {
+        const OppositeEntry& cur = slots[idx];
+        if (cur.pred == 0xFF) {
+          if ((len + 1) * 10 < slots.size() * 7) {
+            slots[idx] = {hash, a, b, p, static_cast<u8>(holds ? 1 : 0)};
+            len += 1;
+            undo.push_back({hash, a, b, p});
+            return true;
+          }
+          break;
+        }
+        if (cur.hash == hash && cur.pred == p && cur.a == a && cur.b == b) return false;
+        idx = (idx + 1) & wrap;
+      }
+    }
+    grow();
+    const usize wrap = slots.size() - 1;
+    usize idx = static_cast<usize>(hash) & wrap;
+    while (slots[idx].pred != 0xFF) idx = (idx + 1) & wrap;
+    slots[idx] = {hash, a, b, p, static_cast<u8>(holds ? 1 : 0)};
+    len += 1;
+    undo.push_back({hash, a, b, p});
+    return true;
+  }
+
+  [[nodiscard]] std::optional<bool> find(u8 p, V a, V b) const noexcept {
+    if (len == 0) return std::nullopt;
+    const u64 hash = hash_of(p, a, b);
+    const usize wrap = slots.size() - 1;
+    usize idx = static_cast<usize>(hash) & wrap;
+    for (;;) {
+      const OppositeEntry& cur = slots[idx];
+      if (cur.pred == 0xFF) return std::nullopt;
+      if (cur.hash == hash && cur.pred == p && cur.a == a && cur.b == b) return cur.holds != 0;
+      idx = (idx + 1) & wrap;
+    }
+  }
+
+  void erase(const OppositeUndo& u) noexcept {
+    if (slots.empty()) return;
+    const usize wrap = slots.size() - 1;
+    usize idx = static_cast<usize>(u.hash) & wrap;
+    for (;;) {
+      const OppositeEntry& cur = slots[idx];
+      if (cur.pred == 0xFF) return;
+      if (cur.hash == u.hash && cur.pred == u.pred && cur.a == u.a && cur.b == u.b) break;
+      idx = (idx + 1) & wrap;
+    }
+    usize hole = idx;
+    usize next = (hole + 1) & wrap;
+    for (;;) {
+      const OppositeEntry& cur = slots[next];
+      if (cur.pred == 0xFF) break;
+      const usize ideal = static_cast<usize>(cur.hash) & wrap;
+      const usize dist_hole = (hole - ideal) & wrap;
+      const usize dist_next = (next - ideal) & wrap;
+      if (dist_hole < dist_next) {
+        slots[hole] = cur;
+        hole = next;
+      }
+      next = (next + 1) & wrap;
+    }
+    slots[hole] = {};
+    len -= 1;
+  }
+};
+
+// Flat canonical (min(a, b), max(a, b)) -> RelMask storage with stable dense
+// entry indices so rehashing buckets never invalidates (slot_idx, prev_mask)
+// undo records.
+struct RelEntry {
+  u64 hash = 0;
+  V lo{};
+  V hi{};
+  u16 mask = kRelTop;
+};
+
+struct RelTable {
+  std::vector<RelEntry> entries;
+  std::vector<u32> buckets;
+
+  [[nodiscard]] bool empty() const noexcept { return entries.empty(); }
+
+  static u64 hash_of(V lo, V hi) noexcept {
+    Hasher h;
+    h.add(lo);
+    h.add(hi);
+    return h.h;
+  }
+
+  void grow() {
+    const usize new_cap = std::max<usize>(buckets.size() * 2, 32);
+    const usize wrap = new_cap - 1;
+    buckets.assign(new_cap, kEmptySlot);
+    for (u32 idx = 0; idx < static_cast<u32>(entries.size()); ++idx) {
+      usize b = static_cast<usize>(entries[idx].hash) & wrap;
+      while (buckets[b] != kEmptySlot) b = (b + 1) & wrap;
+      buckets[b] = idx;
+    }
+  }
+
+  void refine(V lo, V hi, u16 imp, std::vector<std::pair<u32, u16>>& undo) {
+    if (imp == kRelTop) return;
+    const u64 hash = hash_of(lo, hi);
+    if (!buckets.empty()) {
+      const usize wrap = buckets.size() - 1;
+      usize b = static_cast<usize>(hash) & wrap;
+      for (;;) {
+        const u32 slot = buckets[b];
+        if (slot == kEmptySlot) {
+          if ((entries.size() + 1) * 10 < buckets.size() * 7) {
+            const u32 fresh = static_cast<u32>(entries.size());
+            entries.push_back({hash, lo, hi, imp});
+            buckets[b] = fresh;
+            undo.emplace_back(fresh, kRelTop);
+            return;
+          }
+          break;
+        }
+        RelEntry& cur = entries[slot];
+        if (cur.hash == hash && cur.lo == lo && cur.hi == hi) {
+          const u16 next_mask = sync_relmask(static_cast<u16>(cur.mask & imp));
+          if (next_mask != cur.mask) {
+            undo.emplace_back(slot, cur.mask);
+            cur.mask = next_mask;
+          }
+          return;
+        }
+        b = (b + 1) & wrap;
+      }
+    }
+    grow();
+    const usize wrap = buckets.size() - 1;
+    usize b = static_cast<usize>(hash) & wrap;
+    while (buckets[b] != kEmptySlot) b = (b + 1) & wrap;
+    const u32 fresh = static_cast<u32>(entries.size());
+    entries.push_back({hash, lo, hi, imp});
+    buckets[b] = fresh;
+    undo.emplace_back(fresh, kRelTop);
+  }
+
+  [[nodiscard]] u16 lookup(V a, V b) const noexcept {
+    if (entries.empty()) return kRelTop;
+    V lo = a, hi = b;
+    const bool swapped = hi < lo;
+    if (swapped) std::swap(lo, hi);
+    const u64 hash = hash_of(lo, hi);
+    const usize wrap = buckets.size() - 1;
+    usize bucket = static_cast<usize>(hash) & wrap;
+    for (;;) {
+      const u32 slot = buckets[bucket];
+      if (slot == kEmptySlot) return kRelTop;
+      const RelEntry& cur = entries[slot];
+      if (cur.hash == hash && cur.lo == lo && cur.hi == hi) {
+        return swapped ? kFlipRelMask[cur.mask] : cur.mask;
+      }
+      bucket = (bucket + 1) & wrap;
+    }
+  }
+
+  void undo_one(u32 slot, u16 prev_mask) noexcept {
+    if (prev_mask != kRelTop) {
+      entries[slot].mask = prev_mask;
+      return;
+    }
+    const u64 hash = entries[slot].hash;
+    const usize wrap = buckets.size() - 1;
+    usize idx = static_cast<usize>(hash) & wrap;
+    for (;;) {
+      const u32 cur = buckets[idx];
+      if (cur == kEmptySlot) return;
+      if (cur == slot) break;
+      idx = (idx + 1) & wrap;
+    }
+    usize hole = idx;
+    usize next = (hole + 1) & wrap;
+    for (;;) {
+      const u32 cur = buckets[next];
+      if (cur == kEmptySlot) break;
+      const usize ideal = static_cast<usize>(entries[cur].hash) & wrap;
+      const usize dist_hole = (hole - ideal) & wrap;
+      const usize dist_next = (next - ideal) & wrap;
+      if (dist_hole < dist_next) {
+        buckets[hole] = cur;
+        hole = next;
+      }
+      next = (next + 1) & wrap;
+    }
+    buckets[hole] = kEmptySlot;
+    entries.pop_back();
+  }
+};
+
+struct IntUndo {
+  u32 inst_idx = 0;
+  bool inserted = false;
+  IntRange prev{};
+};
+
+struct FloatUndo {
+  u32 inst_idx = 0;
+  bool inserted = false;
+  FloatRange prev{};
+};
+
+// What holds in the block being walked: values that are a known bit there
+// (by instruction: 0 unknown, 1 false, 2 true), and comparisons/value ranges
+// with known outcomes, backed by pre-allocated flat reversible undo stacks.
+struct Facts {
+  bool use_relmask = false;
+  std::vector<u8> bits;
+  std::vector<u32> bits_undo;
+  OppositeTable compares;
+  std::vector<OppositeUndo> compares_undo;
+  RelTable rel;
+  std::vector<std::pair<u32, u16>> rel_undo;
+  std::vector<u32> int_slots;
+  std::vector<IntRange> int_ranges;
+  std::vector<IntUndo> int_undo;
+  std::vector<u32> float_slots;
+  std::vector<FloatRange> float_ranges;
+  std::vector<FloatUndo> float_undo;
+
+  void narrow_int(u32 inst_idx, u32 width, u16 imp, u64 c_val, usize total_insts) {
+    if (int_slots.size() < total_insts) int_slots.assign(total_insts, kEmptySlot);
+    u32 slot = int_slots[inst_idx];
+    if (slot == kEmptySlot) {
+      IntRange fresh = IntRange::top(width);
+      const IntRange top_copy = fresh;
+      fresh.narrow(imp, c_val);
+      if (fresh == top_copy) return;
+      slot = static_cast<u32>(int_ranges.size());
+      int_slots[inst_idx] = slot;
+      int_ranges.push_back(fresh);
+      int_undo.push_back({inst_idx, true, {}});
+      return;
+    }
+    const IntRange before = int_ranges[slot];
+    IntRange after = before;
+    after.narrow(imp, c_val);
+    if (!(after == before)) {
+      int_undo.push_back({inst_idx, false, before});
+      int_ranges[slot] = after;
+    }
+  }
+
+  void undo_int_to(usize mark) noexcept {
+    for (usize n = int_undo.size(); n-- > mark;) {
+      const IntUndo& u = int_undo[n];
+      if (u.inserted) {
+        int_slots[u.inst_idx] = kEmptySlot;
+        int_ranges.pop_back();
+      } else {
+        int_ranges[int_slots[u.inst_idx]] = u.prev;
+      }
+    }
+    int_undo.resize(mark);
+  }
+
+  [[nodiscard]] const IntRange* find_int_range(V v) const noexcept {
+    if (v.kind != V::Inst || v.index >= int_slots.size()) return nullptr;
+    const u32 slot = int_slots[v.index];
+    return slot == kEmptySlot ? nullptr : &int_ranges[slot];
+  }
+
+  static bool same_float_range(const FloatRange& a, const FloatRange& b) noexcept {
+    return a.can_nan == b.can_nan && a.can_ord == b.can_ord && a.lo_strict == b.lo_strict &&
+           a.hi_strict == b.hi_strict && std::bit_cast<u32>(a.lo) == std::bit_cast<u32>(b.lo) &&
+           std::bit_cast<u32>(a.hi) == std::bit_cast<u32>(b.hi);
+  }
+
+  void apply_float(u32 inst_idx, const FloatRange& after, usize total_insts) {
+    if (float_slots.size() < total_insts) float_slots.assign(total_insts, kEmptySlot);
+    u32 slot = float_slots[inst_idx];
+    if (slot == kEmptySlot) {
+      if (same_float_range(after, FloatRange{})) return;
+      slot = static_cast<u32>(float_ranges.size());
+      float_slots[inst_idx] = slot;
+      float_ranges.push_back(after);
+      float_undo.push_back({inst_idx, true, {}});
+      return;
+    }
+    const FloatRange before = float_ranges[slot];
+    if (!same_float_range(after, before)) {
+      float_undo.push_back({inst_idx, false, before});
+      float_ranges[slot] = after;
+    }
+  }
+
+  void narrow_float(u32 inst_idx, u16 imp, u32 raw_c_bits, usize total_insts) {
+    FloatRange cur{};
+    if (inst_idx < float_slots.size() && float_slots[inst_idx] != kEmptySlot) {
+      cur = float_ranges[float_slots[inst_idx]];
+    }
+    cur.narrow(imp, raw_c_bits);
+    apply_float(inst_idx, cur, total_insts);
+  }
+
+  void narrow_float_self(u32 inst_idx, u16 imp, usize total_insts) {
+    FloatRange cur{};
+    if (inst_idx < float_slots.size() && float_slots[inst_idx] != kEmptySlot) {
+      cur = float_ranges[float_slots[inst_idx]];
+    }
+    cur.narrow_self(imp);
+    apply_float(inst_idx, cur, total_insts);
+  }
+
+  void undo_float_to(usize mark) noexcept {
+    for (usize n = float_undo.size(); n-- > mark;) {
+      const FloatUndo& u = float_undo[n];
+      if (u.inserted) {
+        float_slots[u.inst_idx] = kEmptySlot;
+        float_ranges.pop_back();
+      } else {
+        float_ranges[float_slots[u.inst_idx]] = u.prev;
+      }
+    }
+    float_undo.resize(mark);
+  }
+
+  [[nodiscard]] const FloatRange* find_float_range(V v) const noexcept {
+    if (v.kind != V::Inst || v.index >= float_slots.size()) return nullptr;
+    const u32 slot = float_slots[v.index];
+    return slot == kEmptySlot ? nullptr : &float_ranges[slot];
+  }
+};
 
 // What `v` stands for after the replacements so far.
 V resolve(const std::vector<std::optional<V>>& repl, V v) {
@@ -545,6 +1520,105 @@ struct Optimiser {
   // i32_const and bool_const keep theirs.
   V k(Ty ty, u32 bits, u64 x) { return m.int_const(ty, signed_of(bits, x & mask(bits))); }
 
+  [[nodiscard]] std::optional<u32> float_k_bits(V v) const {
+    if (v.kind != V::Const) return std::nullopt;
+    const auto& [ty, c] = at(m.consts_, v.index);
+    if (c.kind != Const::Float || at(m.types_, ty.id).kind != TypeDef::Float) return std::nullopt;
+    return static_cast<u32>(static_cast<u64>(c.value));
+  }
+
+  [[nodiscard]] std::optional<bool> bit_value_of(V v, const Facts& facts) const {
+    if (const auto kv = int_k(v); kv && kv->first == 1) return kv->second != 0;
+    if (v.kind == V::Inst) {
+      const u8 b = at(facts.bits, v.index);
+      if (b != 0) return b == 2;
+    }
+    return std::nullopt;
+  }
+
+  void learn_relmask_cmp(u8 p, V a, V b, bool holds, Facts& facts) const {
+    const u8 slot = pred_slot(p);
+    if (slot >= 31) return;
+    const u16 direct = kPredImplies[slot][holds ? 1 : 0];
+    u16 imp = direct;
+    if (a == b) imp = sync_relmask(static_cast<u16>(imp & kRelSelf));
+    V lo = a, hi = b;
+    if (hi < lo) {
+      std::swap(lo, hi);
+      imp = kFlipRelMask[imp];
+    }
+    facts.rel.refine(lo, hi, imp, facts.rel_undo);
+
+    if (p <= pred::kTrue) {
+      if (a == b && a.kind == V::Inst && at(m.types_, type_of(a).id).kind == TypeDef::Float) {
+        facts.narrow_float_self(a.index, imp, m.insts_.size());
+        return;
+      }
+      if (a.kind == V::Inst) {
+        if (const auto kb = float_k_bits(b); kb && at(m.types_, type_of(a).id).kind == TypeDef::Float) {
+          facts.narrow_float(a.index, direct, *kb, m.insts_.size());
+        }
+      } else if (b.kind == V::Inst) {
+        if (const auto ka = float_k_bits(a); ka && at(m.types_, type_of(b).id).kind == TypeDef::Float) {
+          facts.narrow_float(b.index, kFlipRelMask[direct], *ka, m.insts_.size());
+        }
+      }
+    } else if (p >= pred::kEq && p <= pred::kSle) {
+      if (a.kind == V::Inst) {
+        if (const auto kb = int_k(b); kb && int_bits(type_of(a)) == std::optional<u32>(kb->first)) {
+          facts.narrow_int(a.index, kb->first, direct, kb->second, m.insts_.size());
+        }
+      } else if (b.kind == V::Inst) {
+        if (const auto ka = int_k(a); ka && int_bits(type_of(b)) == std::optional<u32>(ka->first)) {
+          facts.narrow_int(b.index, ka->first, kFlipRelMask[direct], ka->second, m.insts_.size());
+        }
+      }
+    }
+  }
+
+  [[nodiscard]] std::optional<bool> query_relmask_cmp(u8 p, V a, V b, const Facts& facts) const {
+    if (pred_domain(p) == 0) return std::nullopt;
+    u16 rel = facts.rel.lookup(a, b);
+    if (a == b) {
+      rel = sync_relmask(static_cast<u16>(rel & kRelSelf));
+      if (p <= pred::kTrue) {
+        if (const FloatRange* fr = facts.find_float_range(a); fr != nullptr && (fr->can_nan || fr->can_ord)) {
+          const u16 self_f = static_cast<u16>((fr->can_nan ? kFUno : 0) | (fr->can_ord ? kFOeq : 0));
+          rel = static_cast<u16>((rel & ~kFTop) | ((rel & kFTop) & self_f));
+        }
+      }
+    } else if (p <= pred::kTrue) {
+      const FloatRange* fa = facts.find_float_range(a);
+      const FloatRange* fb = facts.find_float_range(b);
+      if (fa != nullptr) {
+        if (const auto kb = float_k_bits(b)) rel = static_cast<u16>(rel & fa->rel_with_const(*kb));
+      }
+      if (fb != nullptr) {
+        if (const auto ka = float_k_bits(a)) rel = static_cast<u16>(rel & kFlipRelMask[fb->rel_with_const(*ka)]);
+      }
+      if (fa != nullptr && fb != nullptr) {
+        rel = static_cast<u16>(rel & rel_between_float_ranges(*fa, *fb));
+      }
+    } else {
+      const IntRange* ia = facts.find_int_range(a);
+      const IntRange* ib = facts.find_int_range(b);
+      if (ia != nullptr) {
+        if (const auto kb = int_k(b); kb && ia->bits == kb->first) {
+          rel = sync_relmask(static_cast<u16>(rel & ia->rel_with_const(kb->second)));
+        }
+      }
+      if (ib != nullptr) {
+        if (const auto ka = int_k(a); ka && ib->bits == ka->first) {
+          rel = sync_relmask(static_cast<u16>(rel & kFlipRelMask[ib->rel_with_const(ka->second)]));
+        }
+      }
+      if (ia != nullptr && ib != nullptr) {
+        rel = sync_relmask(static_cast<u16>(rel & rel_between_int_ranges(*ia, *ib)));
+      }
+    }
+    return eval_pred(rel, p);
+  }
+
   // Notes that `v` (an i1) is `holds` in the block being walked, and what
   // follows from it for the values `v` was made of.
   void learn(V v, bool holds, Facts& facts, u32 depth) const {
@@ -582,10 +1656,28 @@ struct Optimiser {
         }
         learn(x, holds != (kv != 0), facts, depth - 1);
       }
+    } else if (op.kind == Op::Select && facts.use_relmask) {
+      if (op.b == op.c) {
+        learn(op.b, holds, facts, depth - 1);
+      } else {
+        const auto bt = bit_value_of(op.b, facts);
+        const auto bf = bit_value_of(op.c, facts);
+        if (bt && *bt != holds) {
+          learn(op.a, false, facts, depth - 1);
+          learn(op.c, holds, facts, depth - 1);
+        } else if (bf && *bf != holds) {
+          learn(op.a, true, facts, depth - 1);
+          learn(op.b, holds, facts, depth - 1);
+        }
+      }
     } else if (op.kind == Op::Cmp) {
-      // The opposite comparison of the same operands.
-      const CompareKey key{opposite(static_cast<u8>(op.code)), op.a, op.b};
-      if (facts.compares.emplace(key, !holds).second) facts.compares_undo.push_back(key);
+      const u8 p = static_cast<u8>(op.code);
+      if (facts.use_relmask) {
+        learn_relmask_cmp(p, op.a, op.b, holds, facts);
+      } else {
+        // The opposite comparison of the same operands.
+        facts.compares.emplace(opposite(p), op.a, op.b, !holds, facts.compares_undo);
+      }
     }
   }
 
@@ -616,8 +1708,9 @@ struct Optimiser {
           const u64 x = *ka, y = *kb;
           // A shift by the width or more and a division by zero have no
           // defined result: left as they are.
-          const std::optional<u32> amount =
-              y <= 0xFFFF'FFFFull && static_cast<u32>(y) < bits ? std::optional<u32>(static_cast<u32>(y)) : std::nullopt;
+          const std::optional<u32> amount = y <= 0xFFFF'FFFFull && static_cast<u32>(y) < bits
+                                                ? std::optional<u32>(static_cast<u32>(y))
+                                                : std::nullopt;
           u64 r = 0;
           switch (op) {
             case Bin::Add:
@@ -668,8 +1761,8 @@ struct Optimiser {
           return k(ty, bits, r);
         }
         const bool b0 = kb == u64{0}, a0 = ka == u64{0}, b1 = kb == u64{1}, a1 = ka == u64{1};
-        if ((op == Bin::Add || op == Bin::Sub || op == Bin::Or || op == Bin::Xor || op == Bin::Shl ||
-             op == Bin::LShr || op == Bin::AShr) &&
+        if ((op == Bin::Add || op == Bin::Sub || op == Bin::Or || op == Bin::Xor || op == Bin::Shl || op == Bin::LShr ||
+             op == Bin::AShr) &&
             b0)
           return a;
         if ((op == Bin::Add || op == Bin::Or || op == Bin::Xor) && a0) return b;
@@ -698,8 +1791,8 @@ struct Optimiser {
           const bool unordered = x != x || y != y;
           // Bits 0-2 of a predicate: equal, greater, less; bit 3: or
           // unordered.
-          const bool holds = unordered ? (p & 8) != 0
-                                       : ((p & 1) != 0 && x == y) || ((p & 2) != 0 && x > y) || ((p & 4) != 0 && x < y);
+          const bool holds =
+              unordered ? (p & 8) != 0 : ((p & 1) != 0 && x == y) || ((p & 2) != 0 && x > y) || ((p & 4) != 0 && x < y);
           return m.bool_const(holds);
         }
         if (!(code >= pred::kEq && code <= pred::kSle)) return std::nullopt;
@@ -872,7 +1965,8 @@ struct Optimiser {
     bool any = false;
     for (const Func& f : m.funcs_) {
       const std::string_view name = short_name(f.name);
-      const bool s = name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic");
+      const bool s =
+          name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic");
       is_store.push_back(s);
       any |= s;
     }
@@ -998,6 +2092,7 @@ struct Optimiser {
     // The reads of the block being walked since its last store.
     InstSet read;
     Facts facts;
+    facts.use_relmask = (passes & kRelMask) != 0;
     facts.bits.assign(m.insts_.size(), 0);
     std::map<std::vector<std::pair<usize, V>>, V> joins;
     const V yes = m.bool_const(true);
@@ -1005,9 +2100,9 @@ struct Optimiser {
     struct Step {
       bool enter = true;
       usize b = 0;
-      usize known_mark = 0, bits_mark = 0, cmp_mark = 0;
+      usize known_mark = 0, bits_mark = 0, cmp_mark = 0, rel_mark = 0, int_mark = 0, float_mark = 0;
     };
-    std::vector<Step> steps{Step{true, 0, 0, 0, 0}};
+    std::vector<Step> steps{Step{true, 0}};
     const auto known_bit = [&](V v) {
       if (v.kind != V::Inst) return v;
       const u8 bit = at(facts.bits, v.index);
@@ -1017,18 +2112,28 @@ struct Optimiser {
       const Step step = steps.back();
       steps.pop_back();
       if (!step.enter) {
-        for (usize n = step.known_mark; n < known_undo.size(); ++n) known.remove(known_undo[n].first, known_undo[n].second);
+        for (usize n = step.known_mark; n < known_undo.size(); ++n)
+          known.remove(known_undo[n].first, known_undo[n].second);
         known_undo.resize(step.known_mark);
         for (usize n = step.bits_mark; n < facts.bits_undo.size(); ++n) at(facts.bits, facts.bits_undo[n]) = 0;
         facts.bits_undo.resize(step.bits_mark);
-        for (usize n = step.cmp_mark; n < facts.compares_undo.size(); ++n) facts.compares.erase(facts.compares_undo[n]);
+        for (usize n = facts.compares_undo.size(); n-- > step.cmp_mark;) facts.compares.erase(facts.compares_undo[n]);
         facts.compares_undo.resize(step.cmp_mark);
+        for (usize n = facts.rel_undo.size(); n-- > step.rel_mark;) {
+          facts.rel.undo_one(facts.rel_undo[n].first, facts.rel_undo[n].second);
+        }
+        facts.rel_undo.resize(step.rel_mark);
+        facts.undo_int_to(step.int_mark);
+        facts.undo_float_to(step.float_mark);
         continue;
       }
       const usize b = step.b;
       const usize known_mark = known_undo.size();
       const usize bits_mark = facts.bits_undo.size();
       const usize cmp_mark = facts.compares_undo.size();
+      const usize rel_mark = facts.rel_undo.size();
+      const usize int_mark = facts.int_undo.size();
+      const usize float_mark = facts.float_undo.size();
       // Reached from one block alone, by one side of its branch: the
       // condition is that side's, here and in every block below.
       if ((passes & kFacts) != 0 && at(tree.preds, b).size() == 1) {
@@ -1039,6 +2144,8 @@ struct Optimiser {
         }
       }
       const bool has_bits = !facts.bits_undo.empty();
+      const bool has_rel_facts =
+          facts.use_relmask && (!facts.rel.empty() || !facts.int_ranges.empty() || !facts.float_ranges.empty());
       read.clear();
       // Two joins of the same values from the same blocks are one.
       if ((passes & kReuse) != 0 && at(m.blocks_, b).phis.size() > 1) {
@@ -1077,13 +2184,22 @@ struct Optimiser {
           changed |= bit != r;
           v = bit;
         });
-        if (!facts.compares.empty() && m.insts_[i].op.kind == Op::Cmp) {
+        if (m.insts_[i].op.kind == Op::Cmp) {
           const Op& op = m.insts_[i].op;
-          const auto it = facts.compares.find(CompareKey{static_cast<u8>(op.code), op.a, op.b});
-          if (it != facts.compares.end()) {
-            at(repl, i) = it->second ? yes : no;
-            changed = true;
-            continue;
+          if (has_rel_facts) {
+            if (const auto folded = query_relmask_cmp(static_cast<u8>(op.code), op.a, op.b, facts)) {
+              at(repl, i) = *folded ? yes : no;
+              ++opt::g_facts_cmp_folds_for_test;
+              changed = true;
+              continue;
+            }
+          } else if (!facts.compares.empty()) {
+            if (const auto folded = facts.compares.find(static_cast<u8>(op.code), op.a, op.b)) {
+              at(repl, i) = *folded ? yes : no;
+              ++opt::g_facts_cmp_folds_for_test;
+              changed = true;
+              continue;
+            }
           }
         }
         if ((passes & kFold) != 0) {
@@ -1132,9 +2248,9 @@ struct Optimiser {
         if (has_bits) c = known_bit(c);
         term->cond = c;
       }
-      steps.push_back(Step{false, 0, known_mark, bits_mark, cmp_mark});
+      steps.push_back(Step{false, 0, known_mark, bits_mark, cmp_mark, rel_mark, int_mark, float_mark});
       const std::vector<usize>& children = tree.children[b];
-      for (usize n = children.size(); n-- > 0;) steps.push_back(Step{true, children[n], 0, 0, 0});
+      for (usize n = children.size(); n-- > 0;) steps.push_back(Step{true, children[n]});
     }
     if (!changed) return false;
     // Keep only the base current. Never redirect a candidate load to a
@@ -2420,6 +3536,9 @@ struct Optimiser {
   }
 
   void optimise(u32 passes) {
+    if ((passes & kFacts) != 0) {
+      passes |= opt::env_relmask_pass() | opt::g_extra_passes_for_test;
+    }
     if ((passes & (kFold | kReuse | kFacts | kLoads | kFixed)) != 0) {
       // Values merged in one round can make two joins the same in the next
       // (a loop's registers that only go round), and a branch that goes one
