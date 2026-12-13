@@ -1119,3 +1119,111 @@ TEST(emit_trace_ray_inline_receives_clamped_tmin_only_when_clamped) {
 #endif
   }
 }
+
+TEST(emit_shadow_rules_nvidia_cascades_and_rounded_point_samples) {
+  constexpr u64 kCascadesAlphaCb = 0x922e'1d0e'e1e1'9a85ull;
+  constexpr u64 kSunShadowMinMax = 0x52a8'6f2c'41d1'882bull;
+  constexpr std::array<u64, 6> kTiledCascadesLanePairs = {
+      0xf133'e35e'fed2'a48aull, 0x20b7'8ee1'2ecd'b57dull, 0xce79'e9eb'a7ae'0348ull,
+      0xfa0b'd10a'35bf'ef3cull, kCascadesAlphaCb,         0xbe6c'e5d8'49d5'1127ull,
+  };
+  for (const u64 h : kTiledCascadesLanePairs) {
+    CHECK(bh::rule_for_host(h, true) == bh::Rule::LanePairs);
+    CHECK(bh::rule_for_host(h, false) == bh::Rule::LanePairs);
+    CHECK(!bh::stripped_gone_of(h));
+  }
+  constexpr std::array<u64, 3> kStrippedShadows = {
+      0xd7db'5773'1ada'919bull, 0xb4b0'4272'3270'7598ull, 0xabd7'a221'0689'8c66ull,
+  };
+  for (const u64 h : kStrippedShadows) {
+    CHECK(bh::stripped_gone_of(h));
+  }
+  CHECK(bh::lowering_of(kSunShadowMinMax).rounded_points);
+  CHECK(!bh::lowering_of(0).rounded_points);
+  const auto plain = cs_program(false, {64, 1, 1});
+  std::vector<u64> tags;
+  const auto key = digest(kSunShadowMinMax, &plain, false, &tags);
+  CHECK(key != bh::kNoRules && has(tags, 4));
+
+  // End-to-end lowering of image_sample_lz (2D) through an immediate sampler:
+  // emits the +1/512 texel division only when rounded_points is active AND point_rounds(w0, w2) holds,
+  // and passes dxil.dll validation.
+  const auto lower_point_sample = [](bool listed, u32 word0, u32 word2) -> std::vector<u8> {
+    const bh::EnteredLowering entered(bh::Lowering{.rounded_points = listed});
+    const auto s_mov_b32 = [](u8 sdst, u8 src0) -> u32 {
+      return 0xBE80'0000u | (static_cast<u32>(sdst) << 16) | (0x03u << 8) | src0;
+    };
+    const auto vop1 = [](u16 op, u8 vdst, u16 src0) -> u32 {
+      return 0x7E00'0000u | (static_cast<u32>(vdst) << 17) | (static_cast<u32>(op) << 9) | (src0 & 0x1FFu);
+    };
+    std::vector<u32> words = {
+        s_mov_b32(5, 0x80),
+        s_mov_b32(7, 0x80),
+        (0x3Du << 26) | (0x02u << 18) | (8u << 6) | (4u >> 1),
+        125u << 25,
+        (0x3Du << 26) | (0x03u << 18) | (16u << 6) | (6u >> 1),
+        125u << 25,
+    };
+    for (u8 i = 0; i < 4; ++i) words.push_back(vop1(0x001, static_cast<u8>(i + 1), i));
+    const std::array<std::pair<u8, u32>, 4> s_words = {{{24, word0}, {25, 0u}, {26, word2}, {27, 0u}}};
+    for (const auto [reg, word] : s_words) {
+      words.push_back(s_mov_b32(reg, 0xFF));
+      words.push_back(word);
+    }
+    // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1 dim:2D
+    words.push_back((0x3Cu << 26) | (0x27u << 18) | (1u << 8) | (1u << 3));
+    words.push_back((6u << 21) | (4u << 16) | (5u << 8) | 1u);
+    // v_mov_b32 v0, v5; buffer_store_dword v0, off, s[8:11], 0; s_endpgm
+    words.push_back(vop1(0x001, 0, 256 + 5));
+    words.push_back((0x38u << 26) | (0x1Cu << 18));
+    words.push_back((0x80u << 24) | (2u << 16));
+    words.push_back(0xBF81'0000u);
+
+    shader::NativeProgram n;
+    n.stage = shader::HwStage::Cs;
+    n.wave64 = false;
+    n.io = shader::ComputeIo{7u << 1, {1, 1, 1}};
+    n.vgprs = 8;
+    n.layout.push_back({shader::RootType::Constants, 0, 4, 0, 0, 0});
+    n.layout.push_back({shader::RootType::Table, 0, 1, 0, 4, 1});
+    n.layout.push_back({shader::RootType::Table, 0, 1, 0, 6, 2});
+    n.used.push_back({shader::ResourceType::Uav, shader::RootType::Table, 0, 0, 0, 4, 4, 1});
+    n.used.push_back({shader::ResourceType::Srv, shader::RootType::Table, 0, 0, 0, 8, 6, 2});
+    n.code.resize(words.size() * sizeof(u32));
+    std::memcpy(n.code.data(), words.data(), n.code.size());
+    const auto p = ir::build(n.code, false, 32);
+    CHECK(p.has_value());
+    if (!p) return {};
+    const auto st = shader::structure::structure(*p);
+    const auto io = shader::io::raise(*p, n);
+    CHECK(st && io);
+    if (!st || !io) return {};
+    const auto res = shader::resource::track(*p, n.layout, n.stage, &*st);
+    CHECK(res.has_value());
+    if (!res) return {};
+    const auto out = em::lower::lower({n, *p, *st, *io, *res, {}, {}, {}, 0, {}});
+    CHECK(out.has_value());
+    if (!out) return {};
+#ifdef _WIN32
+    if (auto validator = em::Validator::load(em::Validator::default_path())) {
+      auto bytes = out->dxil;
+      const auto ok = validator->validate(bytes);
+      if (!ok) std::printf("rounded point sample DXIL validation failed: %s\n", ok.error().c_str());
+      CHECK(ok.has_value());
+    }
+#endif
+    return out->dxil;
+  };
+
+  constexpr u32 kClamp = 2u | (2u << 3) | (2u << 6);
+  const auto rounded = lower_point_sample(true, kClamp, 0);
+  const auto unlisted = lower_point_sample(false, kClamp, 0);
+  REQUIRE(!rounded.empty() && !unlisted.empty());
+  CHECK(rounded != unlisted && rounded.size() > unlisted.size());
+  // Non-rounding samplers (truncating bit set, linear mag, linear min, linear mip) emit byte-identical DXIL
+  // whether or not the program is in kRoundedPointSamples:
+  CHECK(lower_point_sample(true, kClamp | (u32{1} << 27), 0) == lower_point_sample(false, kClamp | (u32{1} << 27), 0));
+  CHECK(lower_point_sample(true, kClamp, u32{1} << 20) == lower_point_sample(false, kClamp, u32{1} << 20));
+  CHECK(lower_point_sample(true, kClamp, u32{1} << 22) == lower_point_sample(false, kClamp, u32{1} << 22));
+  CHECK(lower_point_sample(true, kClamp, u32{2} << 26) == lower_point_sample(false, kClamp, u32{2} << 26));
+}

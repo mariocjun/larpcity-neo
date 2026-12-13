@@ -5,6 +5,7 @@
 #include <bit>
 #include <string>
 
+#include "larp/shader/emit/sampler.h"
 #include "lower_impl.h"
 
 namespace larp::shader::emit::lower {
@@ -19,6 +20,19 @@ using gfx10::Operand;
 [[nodiscard]] u32 count_ones(u8 x) { return static_cast<u32>(std::popcount(x)); }
 [[nodiscard]] u32 trailing_zeros(u8 x) { return x == 0 ? 8u : static_cast<u32>(std::countr_zero(x)); }
 [[nodiscard]] usize div_ceil2(usize n) { return (n + 1) / 2; }
+
+// Whether the console's immediate sampler with words 0 and 2 (SQ_IMG_SAMP_WORD0-3) takes a
+// point sample by rounding its scaled coordinate from one level (#4426): truncation bit (word 0,
+// bit 27) clear, point magnification and minification (word 2, bits 20-23), and point or no mip
+// filter (word 2, bits 26-27).
+[[nodiscard]] constexpr bool point_rounds(u32 word0, u32 word2) noexcept {
+  return (word0 & (u32{1} << 27)) == 0 && ((word2 >> 20) & 0xFu) == 0 && ((word2 >> 26) & 3u) <= 1u;
+}
+static_assert(point_rounds(2u | (2u << 3) | (2u << 6), 0u));
+static_assert(!point_rounds((2u | (2u << 3) | (2u << 6)) | (u32{1} << 27), 0u));
+static_assert(!point_rounds(2u | (2u << 3) | (2u << 6), u32{1} << 20));
+static_assert(!point_rounds(2u | (2u << 3) | (2u << 6), u32{1} << 22));
+static_assert(!point_rounds(2u | (2u << 3) | (2u << 6), u32{2} << 26));
 
 }  // namespace
 
@@ -718,6 +732,47 @@ void Lower::image(const ir::Inst& inst, usize b, usize i) {
           const V k26 = s_.m.i32_const(26);
           os[k] = s_.m.bin(c, Bin::AShr, t, k26);
         }
+      }
+    }
+    if (op == 62 && by_hash::current_lowering().rounded_points && !unorm && kind != 5 &&
+        ss.kind == resource::Source::Constant && ss.constant.size() >= 4 &&
+        point_rounds(ss.constant[0], ss.constant[2])) {
+      const bitcode::Ty i32t = s_.t.i32;
+      const bitcode::Ty f32t = s_.t.f32;
+      const bitcode::Ty dims = s_.m.named_struct("dx.types.Dimensions", std::vector<bitcode::Ty>(4, i32t));
+      const StaticSampler sampler =
+          StaticSampler::from_words({ss.constant[0], ss.constant[1], ss.constant[2], ss.constant[3]});
+      const bool named_level = name == "image_sample_l";
+      V mip = zero;
+      if (!((sampler.max_lod == 0.0f && sampler.min_lod == 0.0f) ||
+            (!named_level && sampler.mip_lod_bias <= 0.0f && sampler.min_lod == 0.0f))) {
+        const V bias = s_.m.f32_const(std::bit_cast<u32>(sampler.mip_lod_bias));
+        V biased = bias;
+        if (named_level) {
+          const V lod_raw = addr_packed(coord_base, coords);
+          const V lod_f = to_float(lod_raw);
+          biased = s_.m.bin(c, Bin::Add, lod_f, bias);
+        }
+        const V hi = s_.m.f32_const(std::bit_cast<u32>(sampler.max_lod));
+        const V lo = s_.m.f32_const(std::bit_cast<u32>(sampler.min_lod));
+        V lod = binary(36, biased, hi);  // min
+        lod = binary(35, lod, lo);       // max
+        const V half = s_.m.f32_const(std::bit_cast<u32>(0.5f));
+        lod = s_.m.bin(c, Bin::Add, lod, half);
+        const V mip_raw = s_.m.cast(c, Cast::FpToUi, lod, i32t);
+        const V base = s_.op(c, "getDimensions", Attr::ReadOnly, dims, 72, {h, zero});
+        const V levels = s_.m.extract(c, base, 3);
+        const V one_i = s_.m.i32_const(1);
+        const V last = s_.m.bin(c, Bin::Sub, levels, one_i);
+        mip = s_.op(c, "binary.i32", Attr::ReadNone, i32t, 40, {mip_raw, last});  // UMin
+      }
+      const V d = s_.op(c, "getDimensions", Attr::ReadOnly, dims, 72, {h, mip});
+      const V step = s_.m.f32_const(std::bit_cast<u32>(1.0f / 512.0f));
+      for (usize k = 0; k < cs.size() && k < spatial; ++k) {
+        V n = s_.m.extract(c, d, static_cast<u32>(k));
+        n = s_.m.cast(c, Cast::UiToFp, n, f32t);
+        const V by = s_.m.bin(c, Bin::SDiv, step, n);
+        cs[k] = s_.m.bin(c, Bin::Add, cs[k], by);
       }
     }
     std::vector<V> args{h, sh};

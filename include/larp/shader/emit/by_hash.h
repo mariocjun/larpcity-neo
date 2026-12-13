@@ -216,6 +216,7 @@ struct Lowering {
   std::optional<u32> own_barriers;
   bool ordered_views = false;
   bool exchanged_adds = false;
+  bool rounded_points = false;
   // A table view that holds a scalar unsigned UAV: the user-data index and
   // the table's dword.
   std::optional<std::pair<u8, u32>> uint_buffer;
@@ -267,6 +268,7 @@ struct NamedList {
 // The rule for the program in `c`, if it has one.
 [[nodiscard]] std::optional<Rule> rule(const Container& c);
 [[nodiscard]] std::optional<Rule> rule_of(u64 hash) noexcept;
+[[nodiscard]] std::optional<Rule> rule_for_host(u64 hash, bool nvidia) noexcept;
 
 // rules_for of a program no table names.
 inline constexpr std::array<u8, 32> kNoRules{};

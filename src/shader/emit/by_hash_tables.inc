@@ -1823,6 +1823,15 @@ inline constexpr u64 kExchangedAdds[] = {
     0x7f61'193d'2c0e'5f22,
 };
 
+// by_hash/rounded_point_samples.rs
+// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+// move their coordinates up by 1/512 of a texel so the host reads the texel the console rounds to
+// at non-power-of-two texel edges (#4426).
+inline constexpr u64 kRoundedPointSamples[] = {
+    // cascadeshadows_processing:CS_MinMaxGenerateMipMaps, the sun shadow's min/max pyramid.
+    0x52a8'6f2c'41d1'882b,
+};
+
 // by_hash/stripped_gone.rs
 // The entries of `by_hash::STRIPPED_GONE`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each

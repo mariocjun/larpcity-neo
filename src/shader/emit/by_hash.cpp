@@ -62,6 +62,7 @@ std::span<const NamedList> lists() noexcept {
       {"chosen_samplers", kChosenSamplers},
       {"ordered_views", kOrderedViews},
       {"exchanged_adds", kExchangedAdds},
+      {"rounded_point_samples", kRoundedPointSamples},
       {"stripped_gone", kStrippedGone},
   };
   return kLists;
@@ -122,6 +123,7 @@ Lowering lowering_of(u64 h) noexcept {
   }
   l.ordered_views = contains(kOrderedViews, h);
   l.exchanged_adds = contains(kExchangedAdds, h);
+  l.rounded_points = contains(kRoundedPointSamples, h);
   // The shadow and raster classifiers access packed tile flags through R32_UINT.
   if (h == 0x9991'e29f'eaa2'6e3eull || h == 0x6735'3810'417f'6c19ull || h == 0x4e9b'58cc'637d'9272ull)
     l.uint_buffer = std::pair<u8, u32>{u8{4}, 480u};
@@ -138,11 +140,15 @@ bool stripped_gone(const Container& c) { return stripped_gone_of(hash(c)); }
 
 u64 hash(const Container& c) { return first8(c.raw); }
 
-std::optional<Rule> rule_of(u64 h) noexcept {
+std::optional<Rule> rule_for_host(u64 h, bool nvidia) noexcept {
+  // All six CS_ShadowRenderTiled* programs stay in kWhole as Rule::LanePairs until
+  // non-uniform lane-mask exchange lowering (#432) is ported to shader.dxil v3.
+  (void)nvidia;
   for (const Whole& e : kWhole)
     if (e.hash == h) return e.rule;
   return std::nullopt;
 }
+std::optional<Rule> rule_of(u64 h) noexcept { return rule_for_host(h, host_nvidia()); }
 std::optional<Rule> rule(const Container& c) { return rule_of(hash(c)); }
 
 void Feed::u64_(u64 v) noexcept {
@@ -247,6 +253,7 @@ std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64>
       f.u64_(u64{l.uint_buffer->first});
       f.u32_(l.uint_buffer->second);
     }
+    if (l.rounded_points) f.u64_(10);
     any = true;
   }
   if (idle_lds_reads_of(h)) {
