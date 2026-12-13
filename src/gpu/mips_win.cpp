@@ -22,6 +22,7 @@
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/formats.h"
 #include "larp/gpu/frame.h"
+#include "larp/gpu/host.h"
 #include "larp/gpu/neo.h"
 #include "larp/gpu/neo_card.h"
 #include "larp/gpu/s3fifo.h"
@@ -1695,8 +1696,11 @@ void compact(Mips& m) {
   if (!sparse_res || sparse_res->first.empty() || sparse_res->second == 0) return;
   const std::vector<u64>& sparse_heaps = sparse_res->first;
 
-  host::Host* const h = host::host();
-  if (h == nullptr || h->device == nullptr) return;
+  ID3D12Device* device = texheap::texheap_hooks().host_device != nullptr ? texheap::texheap_hooks().host_device() : nullptr;
+  if (device == nullptr) {
+    if (host::Host* const h = host::host()) device = h->device;
+  }
+  if (device == nullptr) return;
 
   const auto rank = [&](u64 heap_id) -> std::optional<usize> {
     if (heap_id == 0) return std::nullopt;
@@ -1766,7 +1770,7 @@ void compact(Mips& m) {
     if (old_tex == nullptr) continue;
     const std::optional<u32> sub_count = single_plane_subresources(g.hosted->desc());
     if (!sub_count || *sub_count == 0) continue;
-    const auto relocated_tex = texheap::relocate(h->device, old_tex);
+    const auto relocated_tex = texheap::relocate(device, old_tex);
     if (!relocated_tex) {
       ++refused;
       g_compacted[3].fetch_add(1, std::memory_order_relaxed);
