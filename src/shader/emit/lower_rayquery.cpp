@@ -40,6 +40,7 @@ using sites::Synthetic;
 
 // A synthetic instruction of `sites`.
 void Lower::synthetic(const ir::Inst& inst, usize b, usize i, Synthetic s) {
+  trace::record_rule(trace::RuleId::LowerBvhRayQuery);
   const sites::Site& site = some_or(sites::site(s.site), "a ray-query site not in the table");
   switch (s.kind) {
     case Kind::Init: {

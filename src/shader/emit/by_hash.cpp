@@ -5,9 +5,10 @@
 #include <vector>
 
 #include "larp/shader/emit/emit.h"
-#include "larp/shader/emit/sites.h"
 #include "larp/shader/emit/scoped_digests.h"  // generated (tools/scoped_digests.cpp)
+#include "larp/shader/emit/sites.h"
 #include "larp/shader/gfx10.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::by_hash {
 
@@ -67,7 +68,9 @@ std::span<const NamedList> lists() noexcept {
 }
 
 bool replace_code(std::span<u8> code) {
-  for (const Code* rule : code_rules(code)) {
+  const std::vector<const Code*> matched = code_rules(code);
+  if (!matched.empty()) trace::record_rule(trace::RuleId::P1_NativeExtract);
+  for (const Code* rule : matched) {
     usize k = 0;
     for (usize at = rule->from; at < rule->to; at += 4, ++k) {
       const u32 word = k < rule->words.size() ? rule->words[k] : kSNop;

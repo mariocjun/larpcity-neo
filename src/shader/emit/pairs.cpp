@@ -43,6 +43,7 @@
 #include <string>
 
 #include "larp/shader/emit/bitcode.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::bitcode {
 
@@ -296,6 +297,7 @@ std::optional<i64> Module::dx_code(u32 i) const {
 }
 
 const char* Module::pair_lanes(std::optional<Counter> counter) {
+  trace::record_rule(trace::RuleId::PairsWave64To32);
   if (failed_) return kPairsPanicked;
   const char* why = pair(counter);
   return failed_ ? kPairsPanicked : why;

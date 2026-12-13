@@ -120,6 +120,7 @@ V Lower::place_bits(const ir::Inst& inst, ir::Reg reg, V x, u8 sel, u8 unused) {
 }
 
 void Lower::write_f(const ir::Inst& inst, V f, std::optional<V> guard) {
+  trace::record_rule(trace::RuleId::LowerValuFloat);
   const auto* v = std::get_if<gfx10::Valu>(&inst.fields);
   if (v == nullptr) panic("unreachable");
   if (v->omod != 0) {
@@ -216,6 +217,7 @@ std::vector<V> Lower::end_guarded(std::optional<std::pair<usize, usize>> at,
 // the console's wave size (lanes are thread ids in group order there).
 // Pixel lanes match only within a quad.
 void Lower::cross_lane(bool quad) {
+  trace::record_rule(trace::RuleId::LowerWave);
   if (s_.mesh) {
     // shortcut: no wave size for mesh shaders in SM 6.6, so host
     // lanes cannot follow the console's; emulate through group-shared
@@ -413,6 +415,7 @@ std::optional<std::pair<u32, u32>> mesh_counts(const Parts& x, const Mesh& mesh,
 
 // Otherwise use the declared maxima and start every primitive culled.
 void Lower::mesh_prologue(const emit::Mesh& mesh_in) {
+  trace::record_rule(trace::RuleId::LowerMesh);
   emit::Mesh mesh = mesh_in;
   const u32 threads = must(s_.threads, "mesh")[0];
   if (mesh.topology != 2) fail("a mesh shader not drawing triangles");
@@ -498,6 +501,7 @@ V Lower::lane_index() {
 // `x` of lane `src` (in this lane's quad) through quad reads, whose
 // lane must be a constant.
 V Lower::quad_pick(V x, V src) {
+  trace::record_rule(trace::RuleId::LowerWave);
   s_.flags |= flags::kWaveOps;
   const usize c = cur_;
   const V three = s_.m.i32_const(3);
@@ -521,6 +525,7 @@ V Lower::quad_pick(V x, V src) {
 // across y, the diagonal) is that quad operation; any other takes, by this lane's
 // position, its own value or that of one such exchange.
 V Lower::quad_read(V x, std::array<u32, 4> pick) {
+  trace::record_rule(trace::RuleId::LowerWave);
   s_.flags |= flags::kWaveOps;
   const usize c = cur_;
   const bitcode::Ty i32t = s_.t.i32;
@@ -569,6 +574,7 @@ V Lower::quad_read(V x, std::array<u32, 4> pick) {
 // shortcut: where neither holds they are read here, a lane that is not here as the host
 // gives it.
 std::array<V, 3> Lower::quad_lanes(ir::Value v, V x) {
+  trace::record_rule(trace::RuleId::LowerWave);
   s_.flags |= flags::kWaveOps;
   if (!quad_every_) quad_every_ = all_lane_blocks(x_.st);
   const std::optional<std::vector<bool>> every = *quad_every_;
@@ -620,6 +626,7 @@ std::array<V, 3> Lower::quad_lanes(ir::Value v, V x) {
 // bottom right): the quad lane whose lane index is this lane's, asked at the program's
 // entry, where every lane of the quad is.
 V Lower::quad_position() {
+  trace::record_rule(trace::RuleId::LowerWave);
   if (quad_pos_) return *quad_pos_;
   const usize e = s_.entry;
   const bitcode::Ty i32t = s_.t.i32;
@@ -1084,6 +1091,7 @@ void Lower::ds(const ir::Inst& inst, usize b, usize i) {
     return;
   }
   if (s_.lds_dwords == 0) fail("LDS the program does not allocate");
+  trace::record_rule(trace::RuleId::LowerLds);
   if (!addr) fail("an LDS address");
   const V a = vgprs(inst, *addr, 1)[0];
   // A read is a load every lane that gets here makes, whose result a lane outside EXEC

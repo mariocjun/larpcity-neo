@@ -63,6 +63,7 @@
 #include "larp/shader/emit/bitcode.h"
 #include "larp/shader/emit/emit.h"
 #include "larp/shader/emit/mesh_link.h"
+#include "larp/shader/rule_trace.h"
 #if __has_include("larp/shader/emit/shader.h")
 #include "larp/shader/emit/shader.h"
 #define LARP_OPT_HAS_SHADER_H 1
@@ -3539,6 +3540,8 @@ struct Optimiser {
     if ((passes & kFacts) != 0) {
       passes |= opt::env_relmask_pass() | opt::g_extra_passes_for_test;
     }
+    if ((passes & (kDead | kFold | kReuse)) != 0) trace::record_rule(trace::RuleId::OptDeadFoldReuse);
+    if ((passes & (kFacts | kLoads | kFixed)) != 0) trace::record_rule(trace::RuleId::OptFactsLoadsFixed);
     if ((passes & (kFold | kReuse | kFacts | kLoads | kFixed)) != 0) {
       // Values merged in one round can make two joins the same in the next
       // (a loop's registers that only go round), and a branch that goes one

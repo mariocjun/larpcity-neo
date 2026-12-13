@@ -414,6 +414,7 @@ void Lower::memory_smem(const ir::Inst& inst) {
 // A dword of a lane mask as a number: the ballot of the lanes' bits,
 // taken in the block that writes the mask (see `MaskData`).
 V Lower::mask_dword(ir::Value v) {
+  trace::record_rule(trace::RuleId::LowerWave);
   ir::Value lo = v;
   bool high = false;
   if (const auto it = x_.st.highs.find(v); it != x_.st.highs.end()) {

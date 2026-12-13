@@ -34,6 +34,7 @@
 #include "larp/shader/emit/sites.h"
 #include "larp/shader/emit/wave.h"
 #include "larp/shader/gfx10_fields.h"
+#include "larp/shader/rule_trace.h"
 
 // The Rust shadows locals freely, and names locals as it names methods.
 #pragma warning(disable : 4456 4457 4458 4459)

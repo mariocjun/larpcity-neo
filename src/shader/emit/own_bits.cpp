@@ -15,6 +15,7 @@
 #include "larp/shader/emit/wave.h"
 #include "larp/shader/gfx10_fields.h"
 #include "larp/shader/resource.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::own_bits {
 
@@ -712,6 +713,7 @@ struct Ctx {
 }  // namespace
 
 OwnBits find(const Program& p, const Structured& st) {
+  trace::record_rule(trace::RuleId::P8_WaveAnalysis);
   OwnBits out;
   std::optional<Ctx> ctx;
   for (usize b = 0; b < p.blocks.size(); ++b) {

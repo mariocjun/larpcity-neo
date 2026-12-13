@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 #include "larp/shader/resource.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::threading {
 
@@ -38,6 +39,7 @@ std::optional<u32> immediate(const Operand& op) noexcept {
 }  // namespace
 
 std::optional<std::vector<Edge>> constant_edges(const Program& p, const Structured& st) {
+  trace::record_rule(trace::RuleId::P8_WaveAnalysis);
   const auto& blocks = p.blocks;
   std::unordered_map<u32, u32> constants;
   for (usize b = 0; b < blocks.size(); ++b) {

@@ -147,6 +147,7 @@ V Lower::buffer_atomic(u32 op, V h, std::array<V, 3> coords, std::span<const V> 
 }
 
 void Lower::buffer(const ir::Inst& inst, usize b, usize i) {
+  trace::record_rule(trace::RuleId::LowerBuf);
   const auto* fields = std::get_if<gfx10::fields::Buffer>(&inst.fields);
   if (fields == nullptr) panic("unreachable");
   const std::optional<Operand>& data = fields->data;

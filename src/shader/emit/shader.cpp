@@ -13,6 +13,7 @@
 #include "larp/shader/emit/rect.h"
 #include "larp/shader/emit/mesh_link.h"
 #include "larp/shader/emit/sites.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit {
 namespace {
@@ -238,6 +239,7 @@ const char* Shader::pair_lanes(u32 mode) {
 }
 
 V Shader::lds() {
+  trace::record_rule(trace::RuleId::LowerLds);
   if (lds_) return *lds_;
   const Ty arr = m.array(lds_dwords, t.i32);
   const V g = m.global("lds", arr, 3);
@@ -521,6 +523,7 @@ void Shader::kill_by_quad_mask(usize block, usize position, V mask) {
 }
 
 std::vector<u8> Shader::finish() {
+  trace::record_rule(trace::RuleId::BitcodeContainerEmit);
   // Pixel reads must still be checked before dead code elimination.
   const bool link_mesh_outputs = link_request && !link_request->pixel;
   if (link_request && link_request->pixel && (!pixel || !specialize(*link_request, m, inputs))) return {};

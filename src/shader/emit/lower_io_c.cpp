@@ -22,6 +22,7 @@ namespace {
 }  // namespace
 
 void Lower::export_(usize b, usize i) {
+  trace::record_rule(trace::RuleId::LowerInterpExport);
   const auto found_export = exports_.find({b, i});
   if (found_export == exports_.end()) fail("an export I/O raising did not see");
   const io::Export& e = *found_export->second;
@@ -269,6 +270,7 @@ void Lower::export_(usize b, usize i) {
 // Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
 // indices 0: no area).
 void Lower::emit_indices(const io::Export& e, std::optional<V> guard) {
+  trace::record_rule(trace::RuleId::LowerMesh);
   const ir::Value v = some_or(e.values[0], "a primitive export without its indices");
   const V x = i32_of(v);
   const V flat = mesh_thread();

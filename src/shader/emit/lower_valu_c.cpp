@@ -423,6 +423,9 @@ bool Lower::valu16(const ir::Inst& inst, std::string_view name, std::optional<V>
 void Lower::valu16_op(const ir::Inst& inst, std::string_view name, std::optional<V> guard,
                       std::span<const std::string_view> float1, std::span<const std::string_view> float2,
                       std::span<const std::string_view> float3) {
+  const bool is_f16 = name == "v_cvt_f32_f16" || name == "v_cvt_f16_f32" || one_of(name, float1) ||
+                      one_of(name, float2) || one_of(name, float3);
+  trace::record_rule(is_f16 ? trace::RuleId::LowerValuFloat : trace::RuleId::LowerValuInt);
   const gfx10::Valu& v = valu_fields(inst);
   const usize c = cur_;
   const bitcode::Ty i32t = s_.t.i32;
@@ -721,6 +724,7 @@ V Lower::packed_src(const ir::Inst& inst, usize k, bool high, bool float_) {
 void Lower::packed16(const ir::Inst& inst, std::string_view op, std::optional<V> guard) {
   const gfx10::Valu& v = valu_fields(inst);
   const bool float_ = op.ends_with("_f16");
+  trace::record_rule(float_ ? trace::RuleId::LowerValuFloat : trace::RuleId::LowerValuInt);
   constexpr std::string_view kThree[] = {"fma_f16", "mad_u16", "mad_i16"};
   constexpr std::string_view kTwo[] = {
       "add_f16", "mul_f16", "min_f16", "max_f16", "add_u16", "sub_u16", "add_i16", "sub_i16",

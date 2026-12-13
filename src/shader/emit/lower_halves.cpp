@@ -175,6 +175,7 @@ std::set<std::pair<u8, u32>> Lower::places_read_as_halves() {
     }
   }
   std::erase_if(halves, [&](const std::pair<u8, u32>& p) { return other.contains(p) || picked.contains(p.first); });
+  if (!halves.empty()) trace::record_rule(trace::RuleId::LowerHalves);
   return halves;
 }
 
@@ -182,7 +183,10 @@ std::set<std::pair<u8, u32>> Lower::places_read_as_halves() {
 // of `places_read_as_halves` and `inst` moves halves.
 std::optional<std::pair<u8, u32>> Lower::half_place(const Source& src, const ir::Inst& inst) {
   std::optional<std::pair<u8, u32>> place = table_place(src);
-  if (place && halves_only_.contains(*place) && moves_halves(inst)) return place;
+  if (place && halves_only_.contains(*place) && moves_halves(inst)) {
+    trace::record_rule(trace::RuleId::LowerHalves);
+    return place;
+  }
   return std::nullopt;
 }
 

@@ -8,6 +8,7 @@
 #include "larp/shader/emit/lower.h"
 #include "larp/shader/emit/wave.h"
 #include "larp/shader/gfx10_fields.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::alike {
 
@@ -324,6 +325,7 @@ void Alike::makers(const Program& p, const Structured& st, Value v0, std::vector
 }
 
 std::optional<Alike> find(const Program& p, const Structured& st, std::span<const Value> own_reads) {
+  trace::record_rule(trace::RuleId::P8_WaveAnalysis);
   const usize n = p.blocks.size();
   auto regions_opt = lower::branch_regions(st, true);
   if (!regions_opt) return std::nullopt;

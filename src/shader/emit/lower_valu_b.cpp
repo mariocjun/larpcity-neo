@@ -58,6 +58,7 @@ void Lower::valu_op(const ir::Inst& inst, std::optional<V> guard) {
     return;
   }
   if (name == "v_mad_u64_u32") {
+    trace::record_rule(trace::RuleId::LowerValuInt);
     // a * b + c, c and the result 64 bits wide; the carry out
     // of the sum is this lane's bit of the mask it names.
     V a = s(0);
@@ -81,6 +82,7 @@ void Lower::valu_op(const ir::Inst& inst, std::optional<V> guard) {
     return;
   }
   if (name == "v_lshlrev_b64" || name == "v_lshrrev_b64" || name == "v_ashrrev_i64") {
+    trace::record_rule(trace::RuleId::LowerValuInt);
     V n = s(0);
     const V x = src64(inst, 1);
     const bitcode::Ty i64t = s_.m.int_ty(64);

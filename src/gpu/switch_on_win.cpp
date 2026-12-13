@@ -175,6 +175,43 @@ bool translator_build(std::array<u8, 32>* out) {
   return true;
 }
 
+// VariantEnvironmentDigest for LARP_NEO_TRACE_CACHE=1: hashes all runtime
+// options, wave32, nvidia, switches, shader_opt, and view limits WITHOUT
+// hashing shader::sources() text.
+bool translator_variant_environment(std::array<u8, 32>* out) {
+  static const std::array<u8, 32> switches_id = [] {
+    descriptor::host::probe_view_limit();
+    Blake3 h;
+    for (const std::string_view name : shader::kSwitches) {
+      h.update(name.data(), name.size());
+      h.update("=", 1);
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      if (const char* value = std::getenv(std::string(name).c_str())) h.update(value, std::strlen(value));
+      h.pod(u8{0});
+    }
+    return h.finish256();
+  }();
+  Blake3 hash;
+  hash.update(switches_id);
+  hash.pod(em::loop_limit());
+  hash.pod(static_cast<u8>(em::loop_report()));
+  hash.pod(em::table_cbv_limit());
+  hash.pod(em::corner_index_mask());
+  hash.pod(em::shader::view_heap_limit());
+  hash.pod(em::shader::view_title_limit());
+  hash.pod(static_cast<u8>(em::host_uses_wave32()));
+  hash.pod(static_cast<u8>(em::host_nvidia()));
+  const auto opts = em::translation_options();
+  const u32 opt_bits = (u32{opts.fast_minmax} << 0) | (u32{opts.mesh_counts} << 1) | (u32{opts.native_f16} << 2) |
+                       (u32{opts.supports_f16} << 3) | (u32{opts.convert_half} << 4) | (u32{opts.sdk_layout} << 5) |
+                       (u32{opts.table_bounds} << 6) | (u32{opts.wide_smem} << 7) | (u32{opts.compact_half} << 8) |
+                       (u32{opts.fixed_cbv} << 9) | (u32{opts.direct_words} << 10);
+  hash.pod(opt_bits);
+  hash.pod(em::shader_opt());
+  *out = hash.finish256();
+  return true;
+}
+
 // The mips request a token stands for: the Rust's Box<Destination> given to the runtime and back once.
 hle::MipDestination mips_destination(uptr at, usize len) {
   mips::Destination d = mips::destination(at, len);
@@ -300,6 +337,7 @@ void fill_translator_hooks() {
   t.translate = [](std::span<const u8> c) { return translated(em::translate(c)); };
   t.translate_quad_masked = [](std::span<const u8> c) { return translated(em::translate_quad_masked(c)); };
   t.build = &translator_build;
+  t.variant_environment = &translator_variant_environment;
   t.host_uses_wave32 = [] { return em::host_uses_wave32(); };
   t.differs_by_diagnostics = [](std::span<const u8> c) { return em::differs_by_diagnostics(c); };
   t.rules_for = [](std::span<const u8> c) { return em::rules_for(c); };

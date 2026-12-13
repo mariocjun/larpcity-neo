@@ -133,6 +133,7 @@ void Lower::inst(usize b, usize i) {
       sop(inst);
     } else if (is_sopp && name == "s_barrier" && no_barrier_.contains(b)) {
     } else if (is_sopp && name == "s_barrier") {
+      trace::record_rule(trace::RuleId::LowerSalu);
       // Thread-group sync with a shared-memory fence, and a UAV
       // fence when the program writes UAVs (the waits before an
       // s_barrier make those writes visible on the console).
@@ -404,6 +405,7 @@ bool Lower::uniform_test(const ir::Inst& inst) {
 bool Lower::is_mask(std::optional<ir::Value> v) { return v && x_.st.masks.contains(*v); }
 
 void Lower::sop(const ir::Inst& inst) {
+  trace::record_rule(trace::RuleId::LowerSalu);
   const auto* fields = std::get_if<gfx10::fields::Sop>(&inst.fields);
   if (fields == nullptr) panic("unreachable");
   const std::optional<gfx10::Operand>& dst = fields->dst;

@@ -35,6 +35,7 @@ using resource::BvhNodes;
 
 // `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
 void Lower::bvh(const ir::Inst& inst, usize b, usize i) {
+  trace::record_rule(trace::RuleId::LowerBvhRayQuery);
   const gfx10::fields::Image* im = std::get_if<gfx10::fields::Image>(&inst.fields);
   if (im == nullptr) panic("unreachable: a node test that is no image instruction");
   if (im->a16 || im->d16 || im->tfe || im->lwe || im->dmask != 0xf) {

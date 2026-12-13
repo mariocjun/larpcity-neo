@@ -12,6 +12,7 @@
 
 #include "larp/shader/emit/lower.h"
 #include "larp/shader/gfx10_fields.h"
+#include "larp/shader/rule_trace.h"
 
 namespace larp::shader::emit::made {
 namespace {
@@ -397,6 +398,7 @@ std::vector<Reg> operands(const Program& p, const Inst& inst) {
 }
 
 Made find(const Program& p, const Structured& st, const std::vector<bool>& all) {
+  trace::record_rule(trace::RuleId::P8_WaveAnalysis);
   const std::vector<usize> order = ir::reverse_postorder(p.blocks);
   std::vector<usize> index(p.blocks.size(), ~usize{0});
   for (usize n = 0; n < order.size(); ++n) index[order[n]] = n;

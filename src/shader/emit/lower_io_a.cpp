@@ -23,6 +23,7 @@ using gfx10::Operand;
 }  // namespace
 
 void Lower::interp(const ir::Inst& inst, resource::Site site) {
+  trace::record_rule(trace::RuleId::LowerInterpExport);
   const auto found = interps_.find(site);
   if (found == interps_.end()) fail("the first half of an interpolation");
   const io::Interp& interp = *found->second;
@@ -373,6 +374,7 @@ void Lower::image(const ir::Inst& inst, usize b, usize i) {
   }
   const std::pair<u32, u32> props{kind | (uav ? 0x1000u : 0u), 0x409u};
   if (name.starts_with("image_atomic_")) {
+    trace::record_rule(trace::RuleId::LowerImage);
     const std::string_view op = name.substr(13);
     // GLC returns the old value. DXIL implements subtraction by adding
     // the two's complement of the operand at the same width.
@@ -505,6 +507,7 @@ void Lower::image(const ir::Inst& inst, usize b, usize i) {
     args.push_back(s_.m.i8_const(0xF));
     const bitcode::Ty void_ = s_.t.void_;
     s_.op(cur_, "textureStore.f32", Attr::NoUnwind, void_, 67, args);
+    trace::record_rule(trace::RuleId::LowerImage);
     (void)end_guarded(at, {});
     return;
   }
@@ -538,6 +541,7 @@ void Lower::image(const ir::Inst& inst, usize b, usize i) {
   } else {
     fail(name);
   }
+  trace::record_rule(sample ? trace::RuleId::LowerSample : trace::RuleId::LowerImage);
   if (op == 72) {
     // Width, height, depth or layers, levels (per dmask) of the level
     // in the first address: DXIL's dimensions; a channel DXIL leaves

@@ -5,6 +5,8 @@
 #include <map>
 #include <string_view>
 
+#include "larp/shader/rule_trace.h"
+
 namespace larp::shader::resource {
 
 using gfx10::Fields;
@@ -2012,6 +2014,7 @@ std::expected<Resources, ShaderError> track_in(const Tracer& t, const Program& p
 
 std::expected<Resources, ShaderError> track(const Program& p, std::span<const RootParam> layout, HwStage stage,
                                             const Structured* lanes) {
+  trace::record_rule(trace::RuleId::P5_ResourceIo);
   Tracer t(p, layout, stage, lanes);
   const auto unsettled = t.init();
   if (t.bad()) return std::unexpected(ShaderError::malformed(kMalformedProgram));

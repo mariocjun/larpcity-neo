@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <string_view>
 
+#include "larp/shader/rule_trace.h"
+
 namespace larp::shader::structure {
 
 using gfx10::Fields;
@@ -1728,6 +1730,7 @@ struct Lanes {
 std::expected<Structured, ShaderError> structure(const Program& program) { return structure_wide(program, {}); }
 
 std::expected<Structured, ShaderError> structure_wide(const Program& program, const std::set<usize>& wide) {
+  trace::record_rule(trace::RuleId::P4_StructureBdd);
   detail::Lanes l(program);
   if (const auto ok = l.init(); !ok) return std::unexpected(ok.error());
   l.wide = wide;
