@@ -651,7 +651,7 @@ Found read(const detail::Store& store, std::string_view entry) {
       const pso_pack::ReadResult res = store.pack->read(*key);
       if (res.kind == pso_pack::ReadResult::Has) {
         s.counts.read.add(Clock::now() - began);
-        return {Found::Has, res.blob};
+        return {Found::File, res.blob};
       }
       if (res.kind == pso_pack::ReadResult::Damaged) {
         s.counts.read.add(Clock::now() - began);
@@ -940,6 +940,7 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
       }
     }
   }
+  const bool has_on_file = on_file.kind == Found::Memory || on_file.kind == Found::File;
   struct LeaderGuard {
     const Store* run = nullptr;
     Key128 key{};
@@ -949,8 +950,8 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
       if (run != nullptr && slot != nullptr) run->single_flight.finish(key, slot, std::move(published));
     }
   } sf_leader{sf_ticket.leader ? run : nullptr, sf_key.value_or(Key128{}), sf_ticket.slot,
-              (sf_ticket.leader && on_file.kind == Found::Has) ? on_file.blob : nullptr};
-  if (on_file.kind == Found::Has && t_warming.first && kind_name != "compute") {
+              (sf_ticket.leader && has_on_file) ? on_file.blob : nullptr};
+  if (has_on_file && t_warming.first && kind_name != "compute") {
     t_warming = {true, true};
     return kAbort;
   }
