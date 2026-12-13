@@ -18,6 +18,7 @@
 
 #include "larp/gpu/allocators.h"
 #include "larp/gpu/barriers.h"
+#include "larp/gpu/cardmem.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/frame.h"
@@ -123,9 +124,12 @@ void fill_switch_hooks() {
   create.build_name = &build_name;
   host::set_create_calls(create);
 
-  // 25. frame.rs's wait: host::tick at every frame (G1's clock, host_clock.h).
+  // 25. frame.rs's wait: host::tick and cardmem::pressure_tick at every frame.
   frame::FrameHooks fr = frame::frame_hooks();
-  fr.host_tick = [] { host::tick(); };
+  fr.host_tick = [] {
+    host::tick();
+    cardmem::pressure_tick(frame::current());
+  };
   frame::set_frame_hooks(fr);
 
   // host.rs's card_ready for shadow (host_texsends.h): on master, filled by no install.

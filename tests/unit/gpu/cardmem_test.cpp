@@ -14,13 +14,16 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "check.h"
 #include "larp/gpu/cardmem.h"
 #include "larp/gpu/heaps.h"
 #include "larp/gpu/hostmem.h"
 #include "larp/gpu/mips.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/ownedslab.h"
+#include "larp/gpu/pager.h"
 #include "larp/gpu/resource.h"
 #include "larp/gpu/texheap.h"
 
@@ -625,4 +628,71 @@ TEST(gpu_texheap_places_textures_in_heaps_that_stay) {
   cm::set_cardmem_hooks(card_before);
   cm::detail::reset();
   th::set_texheap_hooks(before);
+}
+
+TEST(gpu_cardmem_streaming_pressure_thins_far_bands_first_and_small_cards_get_32mb_heaps_and_2400mb_floor) {
+  namespace cd = larp::gpu::cardmem::detail;
+  namespace pd = larp::gpu::pager::detail;
+  // 1. 32 MiB D3D12MA heaps under 10 GiB, 64 MiB at or above.
+  CHECK(th::block_for(6 * kGib) == th::kSmallCardBlock);
+  CHECK(th::block_for(8 * kGib) == th::kSmallCardBlock);
+  CHECK(th::block_for(12 * kGib) == th::kBlock);
+  CHECK(th::block_for(0) == th::kBlock);
+  // 2. 2400 MiB auto_stream_budget floor on 6 GB laptop (5226 MiB budget).
+  CHECK(pd::auto_stream_budget(0, 5226 * kMib, 6 * kGib, true) == pd::kAutoFloor);
+  CHECK(pd::auto_stream_budget(0, 5226 * kMib, 6 * kGib, false) == ((5226 * kMib / 3) & ~u64{0xFFFF}));
+  CHECK(pd::auto_stream_budget(1500 * kMib, 5226 * kMib, 6 * kGib, true) == 1500 * kMib);
+  // 3. 1/32 target margin (at least 160 MiB): 5226 MiB -> 5062 MiB target.
+  CHECK((cm::Figures{5226 * kMib, 5226 * kMib, 0}.target_small_margin() >> 20) == 5226 - 5226 / 32 - 1);
+  CHECK((cm::Figures{4096 * kMib, 4096 * kMib, 0}.target_small_margin() == (4096 - 160) * kMib));
+  // 4. Pressure state machine: refusals raise to 4, card-over caps at 2, calm lowers with bounce backoff.
+  cd::Pressure p{};
+  const cd::Sample pressed{1000, 1000, false};
+  const cd::Sample calm{0, 700, false};
+  std::vector<u32> steps;
+  for (u32 i = 0; i < cd::kRaiseFrames * cd::kMostPressure; ++i) {
+    if (const auto lvl = p.step(pressed)) steps.push_back(*lvl);
+  }
+  CHECK((steps == std::vector<u32>{1, 2, 3, 4}));
+  for (u32 i = 0; i < cd::kLowerFrames - 1; ++i) CHECK(!p.step(calm).has_value());
+  CHECK(p.step(calm) == std::optional<u32>(3));
+  // Immediate re-press within kBounceFrames doubles next calm requirement.
+  for (u32 i = 0; i < cd::kRaiseFrames - 1; ++i) CHECK(!p.step(pressed).has_value());
+  CHECK(p.step(pressed) == std::optional<u32>(4));
+  CHECK(p.bounces == 1);
+  for (u32 i = 0; i < (cd::kLowerFrames << 1) - 1; ++i) CHECK(!p.step(calm).has_value());
+  CHECK(p.step(calm) == std::optional<u32>(3));
+
+  // 5. Runtime integration & line_text purity under LARP_NEO_STREAM_PRESSURE=1 via neo::set_neo_calls.
+  const auto neo_saved = larp::gpu::neo::neo_calls();
+  larp::gpu::neo::set_neo_calls(larp::gpu::neo::NeoCalls{
+      [](std::string_view name) -> std::optional<std::string> {
+        return name == "LARP_NEO_STREAM_PRESSURE" ? std::optional<std::string>("1") : std::nullopt;
+      },
+      [](larp::Level, std::string_view, std::string_view) {}});
+  cd::reset();
+  CHECK(cm::stream_pressure_enabled());
+  const cm::Figures fig6g{5226 * kMib, 5226 * kMib, 4800 * kMib};
+  CHECK(cm::effective_target(fig6g) == fig6g.target_small_margin());
+  // Default detail::line_text stays pure (1/8 margin, 64 MiB blocks) regardless of active switch.
+  const std::string pure_line = cd::line_text(fig6g, hm::Account{}, 0, std::array<u64, 3>{2, 128 * kMib, 128 * kMib}, {});
+  CHECK(pure_line.find("2 of 64 MB") != std::string::npos);
+  const std::string pressure_line =
+      cd::line_text(fig6g, hm::Account{}, 0, std::array<u64, 3>{2, 64 * kMib, 64 * kMib}, {}, th::kSmallCardBlock, true);
+  CHECK(pressure_line.find("2 of 32 MB") != std::string::npos);
+  larp::gpu::neo::set_neo_calls(neo_saved);
+  cd::reset();
+  CHECK(!cm::stream_pressure_enabled());
+  CHECK(cm::effective_target(fig6g) == fig6g.target());
+
+  // 6. Z3-discovered edge-case witnesses:
+  // (a) u64 wraparound witness (ask_bytes = 18446744072565427709 must be rejected, never wrapped below target).
+  CHECK(!cd::may_grow_to_target(2173590171ull, 11177197ull, 18446744072565427709ull, 6442450944ull));
+  CHECK(!cd::may_place_by(cm::Figures{6442450944ull, 6442450944ull, 2173590171ull}, 11177197ull,
+                          18446744072565427709ull));
+  // (b) 2400 MiB floor never exceeds min(process_budget, physical) on <=4 GB or budget-starved cards.
+  CHECK(pd::auto_stream_budget(0, 2000 * kMib, 4096 * kMib, true) == 2000 * kMib);
+  // (c) Corrupted/oversized bounces count (>=32) never triggers u32 shift UB in Pressure::step.
+  cd::Pressure p_ub{.level = 2, .hot = 0, .calm = (cd::kLowerFrames << cd::kMostBounces) - 1, .bounces = 99};
+  CHECK(p_ub.step(calm) == std::optional<u32>(1));
 }

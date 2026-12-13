@@ -72,6 +72,7 @@ void ask(std::optional<u64> budget);
 // The least margin between the budget and the target, and the bounds of
 // Figures::reserve.
 inline constexpr u64 kMarginLeast = u64{256} << 20;
+inline constexpr u64 kSmallMarginLeast = u64{160} << 20;
 inline constexpr u64 kReserveLeast = u64{256} << 20;
 inline constexpr u64 kReserveMost = u64{1} << 30;
 
@@ -87,6 +88,11 @@ struct Figures {
     const u64 margin = budget / 16 > kMarginLeast ? budget / 16 : kMarginLeast;
     return budget > margin ? budget - margin : 0;
   }
+  // Upstream #5690 target: budget less a thirty-second of it, at least 160 MiB.
+  [[nodiscard]] constexpr u64 target_small_margin() const noexcept {
+    const u64 margin = budget / 32 > kSmallMarginLeast ? budget / 32 : kSmallMarginLeast;
+    return budget > margin ? budget - margin : 0;
+  }
   // The free space the streamed textures' heaps are held at while the use is
   // near the target: a sixteenth of the budget, between kReserveLeast and
   // kReserveMost.
@@ -95,6 +101,12 @@ struct Figures {
     return r < kReserveLeast ? kReserveLeast : r > kReserveMost ? kReserveMost : r;
   }
 };
+
+// Whether LARP_NEO_STREAM_PRESSURE=1 is enabled (upstream #5690 6 GB streaming
+// pressure controller, 32 MiB D3D12MA texture heaps, 1/32 target margin, and
+// 2400 MiB stream budget floor).
+[[nodiscard]] bool stream_pressure_enabled();
+[[nodiscard]] u64 effective_target(const Figures& f);
 
 // The card's memory as the layer goes by it this frame; none: the system
 // reports no figures, or no host is made yet.
@@ -107,6 +119,14 @@ struct Figures {
 void ask_texture_drop(u32 levels);
 // The levels below the title's choice; read at every band the title chooses.
 [[nodiscard]] u32 texture_drop() noexcept;
+// The levels below the title's choice for `band` (0 coarsest/farthest, 3
+// finest/nearest): max(texture_drop(), adaptive_drop(pressure_level(), band))
+// when LARP_NEO_STREAM_PRESSURE=1, else texture_drop().
+[[nodiscard]] u32 band_drop(u32 band) noexcept;
+// Steps streaming pressure once per title frame (no-op when off or same frame).
+void pressure_tick(u64 frame);
+// Current streaming pressure level (0 to 4).
+[[nodiscard]] u32 pressure_level() noexcept;
 // The title's band choice is the layer's: ask_texture_drop reaches it.
 void texture_drop_placed() noexcept;
 // The texture detail's line for the menu: empty when it takes effect.
@@ -183,14 +203,108 @@ inline constexpr u64 kGeometryWholeVram = u64{14} << 30;
 [[nodiscard]] constexpr bool may_grow_by(const Figures& f, u64 grown, u64 bytes) noexcept {
   return within_limit(f.used, grown, bytes, f.target());
 }
+[[nodiscard]] constexpr bool may_grow_to_target(u64 used, u64 grown, u64 bytes, u64 target) noexcept {
+  return within_limit(used, grown, bytes, target);
+}
 [[nodiscard]] constexpr bool may_place_by(const Figures& f, u64 placed_since, u64 bytes) noexcept {
   return within_limit(f.used, placed_since, bytes, f.budget / 10 * 8);
 }
 // line()'s text: `blocks` is texheap::blocks(), `c` the counts taken.
 [[nodiscard]] std::string line_text(const std::optional<Figures>& figures, const hostmem::Account& a, u64 kept,
-                                    const std::optional<std::array<u64, 3>>& blocks, const std::array<u64, kCounts>& c);
+                                    const std::optional<std::array<u64, 3>>& blocks, const std::array<u64, kCounts>& c,
+                                    u64 block_bytes = u64{64} << 20, bool small_margin = false);
 // Forgets the frame's look and the alias pool's choice (tests).
 void reset();
+
+inline constexpr u32 kMostTextureDropLevels = 2;
+inline constexpr u32 kMostPressure = 4;
+inline constexpr u32 kCardOverMost = 2;
+inline constexpr u32 kRaiseFrames = 8;
+inline constexpr u32 kLowerFrames = 450;
+inline constexpr u32 kBounceFrames = 300;
+inline constexpr u32 kMostBounces = 3;
+
+[[nodiscard]] constexpr u32 adaptive_drop(u32 level, u32 band) noexcept {
+  const bool is_far = band <= 1;
+  switch (level) {
+    case 0: return 0;
+    case 1: return is_far ? 1u : 0u;
+    case 2: return band <= 2 ? 1u : 0u;
+    case 3: return 1u + (is_far ? 1u : 0u);
+    default: return kMostTextureDropLevels;
+  }
+}
+
+struct Sample {
+  u64 refused = 0;
+  u64 pool_milli = 0;
+  bool card_over = false;
+};
+
+struct Pressure {
+  u32 level = 0;
+  u32 hot = 0;
+  u32 calm = 0;
+  u32 bounces = 0;
+  u32 since_lower = ~u32{0};
+
+  [[nodiscard]] constexpr std::optional<u32> step(Sample s) noexcept {
+    if (since_lower != ~u32{0} && since_lower < ~u32{0} - 1u) ++since_lower;
+    const bool card_pressed = s.card_over && level < kCardOverMost;
+    const bool pressed = s.refused > 0 || card_pressed;
+    if (pressed) {
+      calm = 0;
+      if (hot < ~u32{0}) ++hot;
+      if (hot >= kRaiseFrames && level < kMostPressure) {
+        hot = 0;
+        if (since_lower <= kBounceFrames && bounces < kMostBounces) ++bounces;
+        ++level;
+        return level;
+      }
+      return std::nullopt;
+    }
+    hot = 0;
+    if (s.pool_milli >= 900 || (s.card_over && level <= kCardOverMost)) {
+      calm = 0;
+      return std::nullopt;
+    }
+    if (calm < ~u32{0}) ++calm;
+    const u32 shift = bounces < kMostBounces ? bounces : kMostBounces;
+    if (level > 0 && calm >= (kLowerFrames << shift)) {
+      calm = 0;
+      --level;
+      since_lower = 0;
+      if (level == 0 && bounces > 0) --bounces;
+      return level;
+    }
+    return std::nullopt;
+  }
+};
+
+// Compile-time formal invariants for adaptive_drop and Pressure automaton:
+consteval bool verify_pressure_invariants() noexcept {
+  for (u32 lvl = 0; lvl <= kMostPressure; ++lvl) {
+    for (u32 b = 0; b < 3; ++b) {
+      if (adaptive_drop(lvl, b) < adaptive_drop(lvl, b + 1)) return false;
+    }
+    if (lvl < kMostPressure) {
+      for (u32 b = 0; b <= 3; ++b) {
+        if (adaptive_drop(lvl, b) > adaptive_drop(lvl + 1, b)) return false;
+      }
+    }
+  }
+  Pressure p{};
+  for (u32 i = 0; i < 64; ++i) {
+    (void)p.step(Sample{0, 700, false});
+    if (p.level != 0) return false;
+  }
+  // Card-over-target alone never raises above kCardOverMost (keeps near band sharp).
+  Pressure q{};
+  for (u32 i = 0; i < 200; ++i) (void)q.step(Sample{0, 500, true});
+  if (q.level != kCardOverMost) return false;
+  return true;
+}
+static_assert(verify_pressure_invariants());
 }  // namespace detail
 
 }  // namespace larp::gpu::cardmem

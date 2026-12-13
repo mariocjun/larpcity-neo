@@ -261,6 +261,7 @@ void heap_blocks(Heaps* heaps, u64* count, u64* bytes) {
 // made, or before the first texture.
 std::once_flag g_made;
 std::atomic<Heaps*> g_allocator{nullptr};
+std::atomic<u64> g_chosen_block{kBlock};
 
 HRESULT make_allocator(ID3D12Device* device, Heaps** out) {
   const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -277,8 +278,15 @@ HRESULT make_allocator(ID3D12Device* device, Heaps** out) {
                                   reinterpret_cast<void**>(&adapter));
   factory->Release();
   if (FAILED(hr)) return hr;
+  u64 chosen = compact_heaps() ? (u64{48} << 20) : kBlock;
+  if (cardmem::stream_pressure_enabled()) {
+    DXGI_ADAPTER_DESC adapter_desc{};
+    const u64 dedicated = SUCCEEDED(adapter->GetDesc(&adapter_desc)) ? static_cast<u64>(adapter_desc.DedicatedVideoMemory) : 0;
+    chosen = block_for(dedicated);
+  }
+  g_chosen_block.store(chosen, std::memory_order_relaxed);
   // The allocator holds the device and the adapter it is given.
-  hr = create(device, adapter, compact_heaps() ? (u64{48} << 20) : kBlock, out);
+  hr = create(device, adapter, chosen, out);
   adapter->Release();
   return hr;
 }
@@ -288,10 +296,12 @@ Heaps* allocator(ID3D12Device* device) {
     Heaps* made = nullptr;
     const HRESULT hr = make_allocator(device, &made);
     if (SUCCEEDED(hr) && made != nullptr) {
+      const u64 mb = g_chosen_block.load(std::memory_order_relaxed) >> 20;
+      const std::string sizes = (compact_heaps() || packed()) ? std::format("8 or {}", mb) : std::format("{}", mb);
       log_text(Level::Info, kModule,
                std::format("placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the "
                            "layer's pools, a heap made while the card's budget allows",
-                           compact_heaps() ? "8 or 48" : (packed() ? "8 or 64" : "64")));
+                           sizes));
       if (layout() == Layout::Shared)
         log_text(Level::Info, kModule, made->shared ? "placed textures: shared Tier 2 pool"
                                                   : "placed textures: separate pools required by device");
@@ -306,6 +316,8 @@ Heaps* allocator(ID3D12Device* device) {
 }
 
 }  // namespace
+
+u64 block() noexcept { return g_chosen_block.load(std::memory_order_relaxed); }
 
 void set_texheap_hooks(const TexheapHooks& hooks) noexcept { g_hooks = hooks; }
 const TexheapHooks& texheap_hooks() noexcept { return g_hooks; }

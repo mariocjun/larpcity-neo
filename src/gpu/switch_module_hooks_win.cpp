@@ -124,7 +124,7 @@ void fill_switch_module_hooks() {
   pr.cardmem_target = []() -> std::optional<u64> {
     const std::optional<cardmem::Figures> f = cardmem::figures();
     if (!f) return std::nullopt;
-    return f->target();
+    return cardmem::effective_target(*f);
   };
   present::set_present_hooks(pr);
 

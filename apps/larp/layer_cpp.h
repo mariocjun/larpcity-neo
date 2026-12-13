@@ -77,6 +77,8 @@ namespace larp::app::cpp_gpu {
 LARP_CPP_GPU_CALLS(LARP_CPP_GPU_DECLARE)
 #undef LARP_CPP_GPU_DECLARE
 
+uint32_t cardmem_band_drop(uint32_t band);
+
 }  // namespace larp::app::cpp_gpu
 
 // The function of the layer that runs, at the call; without the Rust library, the C++ one's (the larp_rs_

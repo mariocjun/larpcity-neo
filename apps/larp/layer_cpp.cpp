@@ -231,6 +231,7 @@ void view_slot_freed(uint64_t handle) { gpu::descriptor::view_slot_freed(handle)
 void slotfree_placed(uintptr_t push) { gpu::slotfree::placed(push); }
 void slotfree_defer(uint64_t slot) { gpu::slotfree::defer(slot); }
 uint32_t cardmem_texture_drop() { return gpu::cardmem::texture_drop(); }
+uint32_t cardmem_band_drop(uint32_t band) { return gpu::cardmem::band_drop(band); }
 void cardmem_texture_drop_placed() { gpu::cardmem::texture_drop_placed(); }
 void cardmem_ask_texture_drop(uint32_t levels) { gpu::cardmem::ask_texture_drop(levels); }
 

@@ -46,6 +46,7 @@ std::atomic<usize> g_reserved{0};
 std::atomic<u8> g_budget_from{kBudgetTitles};
 
 std::atomic<u64> g_frame[kCounts];
+std::atomic<u64> g_refused_total{0};
 std::atomic<u64> g_breaches{0};
 // Bytes of the arena committed now.
 std::atomic<u64> g_committed{0};
@@ -138,6 +139,7 @@ void add(usize i, u64 n) noexcept { g_frame[i].fetch_add(n, std::memory_order_re
 // kRefusedRoom): counted, and its bytes summed.
 void refuse(usize i, u64 bytes) noexcept {
   add(i, 1);
+  g_refused_total.fetch_add(1, std::memory_order_relaxed);
   add(i == kRefusedBudget ? kRefusedBudgetBytes : kRefusedRoomBytes, bytes);
 }
 
@@ -624,7 +626,7 @@ void lower_budget() {
   const u64 physical = g_hooks.host_adapter_memory != nullptr ? g_hooks.host_adapter_memory() : 0;
   const auto figures = cardmem::figures();
   const u64 process = figures ? figures->budget : 0;
-  const u64 asked = auto_stream_budget(launch, process, physical);
+  const u64 asked = auto_stream_budget(launch, process, physical, cardmem::stream_pressure_enabled());
   if (asked == 0) return;
   const Title& t = title();
   // The title's pool budget, eight bytes in its mapped image.
@@ -929,6 +931,7 @@ void reset() {
   g_reserved.store(0, std::memory_order_relaxed);
   g_budget_from.store(kBudgetTitles, std::memory_order_relaxed);
   for (auto& c : g_frame) c.store(0, std::memory_order_relaxed);
+  g_refused_total.store(0, std::memory_order_relaxed);
   g_breaches.store(0, std::memory_order_relaxed);
   g_committed.store(0, std::memory_order_relaxed);
   g_park_switch.store(0, std::memory_order_release);
@@ -1355,6 +1358,13 @@ void install_hooks() {
   mips::MipsHooks m = mips::mips_hooks();
   m.pager_in_arena = [](usize at, usize len) { return in_arena(at, len); };
   mips::set_mips_hooks(m);
+}
+
+std::optional<std::array<u64, 3>> pressure_sample() noexcept {
+  if (g_arena[1].load(std::memory_order_relaxed) == 0) return std::nullopt;
+  if (!g_installed.load(std::memory_order_acquire)) return std::nullopt;
+  const auto [used, budget] = title_use();
+  return std::array<u64, 3>{g_refused_total.load(std::memory_order_relaxed), used, budget};
 }
 
 }  // namespace larp::gpu::pager

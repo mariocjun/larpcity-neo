@@ -762,7 +762,9 @@ void install() {
   h.may_place = [](u64 bytes) { return cardmem::may_place(bytes); };
   h.vram_tight = [] {
     const auto f = cardmem::figures();
-    return f && f->used + f->reserve() >= f->target();
+    if (!f) return false;
+    const u64 target = cardmem::effective_target(*f);
+    return f->used >= target || f->reserve() >= target - f->used;
   };
   h.pool_buffer = [](usize start, u64 size, void** heap, u64* offset) {
     const auto placed = poolheap::buffer(start, size);

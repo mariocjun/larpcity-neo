@@ -257,6 +257,12 @@ inline void slotfree_placed([[maybe_unused]] uptr push) { LARP_LAYER(LARP_RS(slo
 // Without a layer nothing would push the slot later: the caller pushes it.
 inline void slotfree_defer([[maybe_unused]] u64 slot) { LARP_LAYER(LARP_RS(slotfree_defer)(slot);) }
 [[nodiscard]] inline u32 cardmem_texture_drop() { return LARP_LAYER_OR(LARP_RS(cardmem_texture_drop)(), 0); }
+[[nodiscard]] inline u32 cardmem_band_drop([[maybe_unused]] u32 band) {
+#if defined(LARP_GPU_LAYER) && defined(LARP_CPP_GPU)
+  if (cpp()) return cpp_gpu::cardmem_band_drop(band);
+#endif
+  return cardmem_texture_drop();
+}
 inline void cardmem_texture_drop_placed() { LARP_LAYER(LARP_RS(cardmem_texture_drop_placed)();) }
 
 // ---- the upscaler

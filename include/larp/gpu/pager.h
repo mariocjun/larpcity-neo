@@ -133,6 +133,10 @@ void set_pager_hooks(const PagerHooks& hooks) noexcept;
 // front end's.)
 void install_hooks();
 
+// The streamed pool as the streaming pressure reads it: {refused_total, used,
+// budget} in bytes; none before the arena is open.
+[[nodiscard]] std::optional<std::array<u64, 3>> pressure_sample() noexcept;
+
 namespace detail {
 
 inline constexpr usize kSlot = usize{4} << 10;
@@ -146,10 +150,19 @@ inline constexpr usize kCategories = 10;
 // The pool budget to lower the title's to: the launch's own where it asked
 // for one, else, on a card whose dedicated memory is under 10 GiB, a third
 // of the smaller of that and the process's current card budget, else none.
-[[nodiscard]] constexpr u64 auto_stream_budget(u64 asked, u64 process_budget, u64 physical) noexcept {
+inline constexpr u64 kAutoFloor = u64{2400} << 20;
+
+[[nodiscard]] constexpr u64 auto_stream_budget(u64 asked, u64 process_budget, u64 physical,
+                                               bool floor_2400 = false) noexcept {
   if (asked != 0) return asked;
   if (physical == 0 || physical >= (u64{10} << 30)) return 0;
-  return ((process_budget < physical ? process_budget : physical) / 3) & ~u64{0xFFFF};
+  const u64 cap = process_budget < physical ? process_budget : physical;
+  const u64 third = (cap / 3) & ~u64{0xFFFF};
+  if (third == 0) return 0;
+  if (!floor_2400) return third;
+  const u64 aligned_cap = cap & ~u64{0xFFFF};
+  const u64 floor = kAutoFloor < aligned_cap ? kAutoFloor : aligned_cap;
+  return third < floor ? floor : third;
 }
 
 inline constexpr u8 kBudgetTitles = 0, kBudgetAsked = 1, kBudgetAuto = 2;

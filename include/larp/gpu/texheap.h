@@ -41,9 +41,19 @@ struct ID3D12Resource;
 
 namespace larp::gpu::texheap {
 
-// The size of a heap of the pools': textures of up to this are cut from such
-// heaps.
+// The size of a heap of the pools' on a card of 10 GiB or more: textures of up
+// to this are cut from such heaps.
 inline constexpr u64 kBlock = u64{64} << 20;
+// The size of a heap on a smaller card (< 10 GiB) when streaming pressure is
+// enabled (upstream #5690): half the size leaves half as much stranded in a
+// heap with one texture left and lets emptied heaps return twice as soon.
+inline constexpr u64 kSmallCardBlock = u64{32} << 20;
+inline constexpr u64 kSmallCard = u64{10} << 30;
+
+[[nodiscard]] constexpr u64 block_for(u64 dedicated) noexcept {
+  return dedicated != 0 && dedicated < kSmallCard ? kSmallCardBlock : kBlock;
+}
+[[nodiscard]] u64 block() noexcept;
 
 // LARP_TEXTURE_PACK=1 separates ordinary textures through 4 MiB from
 // larger ones. These and the 4 KiB placement pool use smaller heaps.

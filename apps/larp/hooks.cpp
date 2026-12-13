@@ -762,9 +762,12 @@ u64 view_pool_freed(u64 slot) {
 }
 
 // In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
-// the title's band less the levels the texture detail asks for.
+// the title's band less the levels the texture detail or the streaming
+// pressure asks for.
 u32 stream_band(float d2, const float* thresholds, u32 n, float scale) {
-  return stream_band_of(d2, thresholds, n, scale, layer::cardmem_texture_drop());
+  const u32 band = stream_band_of(d2, thresholds, n, scale, 0);
+  const u32 drop = layer::cardmem_band_drop(band);
+  return drop >= band ? 0 : band - drop;
 }
 
 // ---------------------------------------------------------------- settings
