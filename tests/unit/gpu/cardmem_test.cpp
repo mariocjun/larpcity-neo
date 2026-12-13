@@ -646,6 +646,9 @@ TEST(gpu_cardmem_streaming_pressure_thins_far_bands_first_and_small_cards_get_32
   CHECK((cm::Figures{5226 * kMib, 5226 * kMib, 0}.target_small_margin() >> 20) == 5226 - 5226 / 32 - 1);
   CHECK((cm::Figures{4096 * kMib, 4096 * kMib, 0}.target_small_margin() == (4096 - 160) * kMib));
   // 4. Pressure state machine: refusals raise to 4, card-over caps at 2, calm lowers with bounce backoff.
+  // Even at level 4, band 3 (nearest NPCs/characters) caps adaptive drop at 1 level so close-up assets
+  // do not collapse into mip-tail clay blobs while band <= 2 drops 2 levels.
+  CHECK(cd::adaptive_drop(4, 0) == 2 && cd::adaptive_drop(4, 2) == 2 && cd::adaptive_drop(4, 3) == 1);
   cd::Pressure p{};
   const cd::Sample pressed{1000, 1000, false};
   const cd::Sample calm{0, 700, false};

@@ -1216,7 +1216,8 @@ bool alloc_map(u8* map) {
         }
         add(kRefusedMaps, 1);
         const u64 used_after = t.used();
-        if (first_fail == SlowFail::SlotBudget || (budget_now > 0 && used_after >= starve_high_watermark(budget_now))) {
+        if (first_fail == SlowFail::SlotBudget ||
+            (read_park_switch() && budget_now > 0 && used_after >= starve_high_watermark(budget_now))) {
           t.starve();
         }
         publish_free_mirrors_locked(used_after, budget_now, st);
@@ -1246,7 +1247,7 @@ bool alloc_map(u8* map) {
         }
         t.peak();
         const u64 used_after = t.used();
-        if (budget_now > 0 && used_after >= starve_high_watermark(budget_now)) {
+        if (read_park_switch() && budget_now > 0 && used_after >= starve_high_watermark(budget_now)) {
           t.starve();
         }
         publish_free_mirrors_locked(used_after, budget_now, st);
@@ -1312,7 +1313,7 @@ void free_map(u8* map) {
     if (admit) {
       const u64 used_now = t.used();
       const u64 budget_now = t.budget();
-      if (budget_now > 0) {
+      if (read_park_switch() && budget_now > 0) {
         if (used_now <= starve_low_watermark(budget_now)) {
           t.unstarve();
         } else if (used_now >= starve_high_watermark(budget_now)) {

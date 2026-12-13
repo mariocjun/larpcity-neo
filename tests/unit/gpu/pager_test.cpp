@@ -1437,8 +1437,10 @@ TEST(gpu_pager_fastfail_mode_avoids_title_lock_and_never_parks) {
 
   Map full(1, 0, {4 * kPage});
   CHECK(pg::alloc_map(full.bytes));
+  // Unlike PARK=1, FASTFAIL=1 does not raise starved prematurely at >=85% on a
+  // successful allocation; starved is only raised on an actual budget refusal.
+  CHECK(g_title.starved == 0);
   const int locks_saturated = g_title.locks;
-  g_title.starved = 0;
 
   Map ask(1, 0, {kPage});
   const auto t0 = std::chrono::steady_clock::now();
@@ -1457,7 +1459,7 @@ TEST(gpu_pager_fastfail_mode_avoids_title_lock_and_never_parks) {
   CHECK(elapsed_ms < 200);
 
   pg::free_map(full.bytes);
-  CHECK(g_title.used == 0 && g_title.starved == 0);
+  CHECK(g_title.used == 0 && g_title.starved == 1);
   CHECK(pg::alloc_map(ask.bytes));
   pg::free_map(ask.bytes);
   CHECK(pd::breaches() == 0);

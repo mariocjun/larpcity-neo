@@ -231,7 +231,7 @@ inline constexpr u32 kMostBounces = 3;
     case 1: return is_far ? 1u : 0u;
     case 2: return band <= 2 ? 1u : 0u;
     case 3: return 1u + (is_far ? 1u : 0u);
-    default: return kMostTextureDropLevels;
+    default: return band == 3 ? 1u : kMostTextureDropLevels;
   }
 }
 
