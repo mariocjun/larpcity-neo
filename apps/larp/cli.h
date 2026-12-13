@@ -1,6 +1,7 @@
 // `larp`'s command line (port of apps/larp main.rs's clap definitions, for
-// the commands the C++ build has: `run`, `config`, `zip-logs`, `nv-profile`
-// and `inspect`). Same spelling of commands, flags and values as the Rust.
+// the commands the C++ build has: `run`, `config`, `zip-logs`, `nv-profile`,
+// `inspect` and `translate`). Same spelling of commands, flags and values as
+// the Rust.
 #pragma once
 
 #include <expected>
@@ -48,6 +49,7 @@ enum class Command : u8 {
   ZipLogs,
   NvProfile,
   Inspect,
+  Translate,
   Help,       // `--help`, `-h`, `help`
   Version,    // `--version`, `-V`
   NotPorted,  // a command of the Rust the C++ build does not have yet
@@ -77,6 +79,21 @@ struct InspectArgs {
   friend bool operator==(const InspectArgs&, const InspectArgs&) = default;
 };
 
+// `larp translate [PATHS]... [--validate] [--pipelines] [--list] [-j|--jobs <JOBS>]`.
+struct TranslateArgs {
+  std::vector<std::string> paths;  // UTF-8; empty defaults to LARP_GAME_DIR
+  // Check emitted DXIL with dxil.dll's validator (LARP_DXIL, else Windows SDK).
+  bool validate = false;
+  // Also create a host D3D12 pipeline for each emitted shader.
+  bool pipelines = false;
+  // Print one line per program and outcome.
+  bool list = false;
+  // Worker threads (default: every logical core).
+  std::optional<usize> jobs;
+
+  friend bool operator==(const TranslateArgs&, const TranslateArgs&) = default;
+};
+
 // The largest budget `--stream-budget` and `--card-budget` take, in MB.
 inline constexpr u64 kMaxBudgetMb = 1'048'576;
 
@@ -92,6 +109,7 @@ struct Cli {
   RunArgs run;
   NvProfileArgs nv_profile;
   InspectArgs inspect;
+  TranslateArgs translate;
   // For NotPorted: the command as written.
   std::string name;
 };

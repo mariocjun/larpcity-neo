@@ -255,7 +255,11 @@ TEST(app_cli) {
   CHECK(parse_of({"--help"})->command == Command::Help);
   CHECK(parse_of({"-V"})->command == Command::Version);
   cli = parse_of({"translate", "x"});
-  CHECK(cli.has_value() && cli->command == Command::NotPorted && cli->name == "translate");
+  CHECK(cli.has_value() && cli->command == Command::Translate && cli->translate.paths == std::vector<std::string>{"x"});
+  for (const char* unported : {"census", "lib-exports", "shader-info"}) {
+    cli = parse_of({unported, "x"});
+    CHECK(cli.has_value() && cli->command == Command::NotPorted && cli->name == unported);
+  }
 
   CHECK(!parse_of({}).has_value());
   CHECK(!parse_of({"run"}).has_value());

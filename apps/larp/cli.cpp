@@ -7,7 +7,7 @@ namespace larp::app {
 
 namespace {
 
-constexpr std::array<std::string_view, 4> kRustOnly = {"census", "lib-exports", "shader-info", "translate"};
+constexpr std::array<std::string_view, 3> kRustOnly = {"census", "lib-exports", "shader-info"};
 
 std::unexpected<std::string> fail(std::string text) { return std::unexpected<std::string>(std::move(text)); }
 
@@ -102,6 +102,85 @@ std::expected<InspectArgs, std::string> inspect(std::span<const std::string> arg
   return out;
 }
 
+std::optional<usize> parse_positive_jobs(std::string_view value) noexcept {
+  if (value.starts_with('+')) value.remove_prefix(1);
+  if (value.empty() || value.front() == '-') return std::nullopt;
+  usize n = 0;
+  const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+  if (ec != std::errc{} || end != value.data() + value.size() || n == 0) return std::nullopt;
+  return n;
+}
+
+// `larp translate [PATHS]... [--validate] [--pipelines] [--list] [-j|--jobs <JOBS>]`.
+std::expected<TranslateArgs, std::string> translate(std::span<const std::string> args) {
+  TranslateArgs out;
+  bool only_values = false;
+  for (usize i = 0; i < args.size(); ++i) {
+    const std::string& written = args[i];
+    const std::string_view arg = written;
+    if (!only_values && arg == "--") {
+      only_values = true;
+      continue;
+    }
+    if (!only_values && arg.starts_with("--")) {
+      const usize eq = arg.find('=');
+      const std::string_view flag = arg.substr(0, eq);
+      if (flag == "--validate" || flag == "--pipelines" || flag == "--list") {
+        if (eq != std::string_view::npos) {
+          return fail("error: unexpected value '" + std::string(arg.substr(eq + 1)) + "' for '" + std::string(flag) +
+                      "' found; no more were expected");
+        }
+        bool& on = flag == "--validate" ? out.validate : (flag == "--pipelines" ? out.pipelines : out.list);
+        if (on) return fail("error: the argument '" + std::string(flag) + "' cannot be used multiple times");
+        on = true;
+        continue;
+      }
+      if (flag == "--jobs") {
+        if (out.jobs) return fail("error: the argument '--jobs <JOBS>' cannot be used multiple times");
+        std::string_view val;
+        if (eq != std::string_view::npos) {
+          val = arg.substr(eq + 1);
+        } else {
+          if (i + 1 >= args.size() || args[i + 1].starts_with("--"))
+            return fail("error: a value is required for '--jobs <JOBS>' but none was supplied");
+          val = args[++i];
+        }
+        const std::optional<usize> n = parse_positive_jobs(val);
+        if (!n)
+          return fail("error: invalid value '" + std::string(val) +
+                      "' for '--jobs <JOBS>': number must be a positive integer");
+        out.jobs = *n;
+        continue;
+      }
+      return fail("error: unexpected argument '" + written + "' found");
+    }
+    if (!only_values && arg.size() > 1 && arg.starts_with('-')) {
+      if (arg == "-j" || arg.starts_with("-j")) {
+        if (out.jobs) return fail("error: the argument '--jobs <JOBS>' cannot be used multiple times");
+        std::string_view val;
+        if (arg == "-j") {
+          if (i + 1 >= args.size() || args[i + 1].starts_with("--"))
+            return fail("error: a value is required for '--jobs <JOBS>' but none was supplied");
+          val = args[++i];
+        } else if (arg.starts_with("-j=")) {
+          val = arg.substr(3);
+        } else {
+          val = arg.substr(2);
+        }
+        const std::optional<usize> n = parse_positive_jobs(val);
+        if (!n)
+          return fail("error: invalid value '" + std::string(val) +
+                      "' for '--jobs <JOBS>': number must be a positive integer");
+        out.jobs = *n;
+        continue;
+      }
+      return fail("error: unexpected argument '" + written + "' found");
+    }
+    out.paths.push_back(written);
+  }
+  return out;
+}
+
 }  // namespace
 
 Level parse_log_level(std::string_view rest) noexcept {
@@ -157,6 +236,13 @@ std::string_view usage() noexcept {
          "            larp inspect <FILE> [--imports] [--exports]\n"
          "              --imports  List every imported function\n"
          "              --exports  List every exported function\n"
+         "  translate Run every shader found (containers, SGD5 files) through the translator\n"
+         "            and report what it cannot handle yet\n"
+         "            larp translate [PATHS]... [--validate] [--pipelines] [--list] [-j|--jobs <JOBS>]\n"
+         "              --validate        Check emitted DXIL with dxil.dll's validator\n"
+         "              --pipelines       Also create a host D3D12 pipeline for each emitted shader\n"
+         "              --list            Print one line per program and outcome\n"
+         "              -j, --jobs <JOBS> Worker threads (default: every logical core)\n"
          "\n"
          "Options:\n"
          "      --lang <TAG>  Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto)\n"
@@ -213,6 +299,16 @@ std::expected<Cli, std::string> parse(std::span<const std::string> args) {
     if (!parsed) return fail(std::move(parsed.error()));
     cli.command = Command::Inspect;
     cli.inspect = std::move(*parsed);
+    return cli;
+  }
+  if (command == "translate") {
+    for (usize i = 1; i < args.size() && args[i] != "--"; ++i) {
+      if (args[i] == "--help" || args[i] == "-h") return cli;
+    }
+    auto parsed = translate(args.subspan(1));
+    if (!parsed) return fail(std::move(parsed.error()));
+    cli.command = Command::Translate;
+    cli.translate = std::move(*parsed);
     return cli;
   }
   for (const std::string_view rust : kRustOnly) {

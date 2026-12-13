@@ -1,6 +1,6 @@
 // `larp`: the command-line front end (port of apps/larp main.rs; the
 // commands the C++ build has so far are `run`, `config`, `zip-logs`,
-// `nv-profile` and `inspect`).
+// `nv-profile`, `inspect` and `translate`).
 //
 // Every command reads the user's own files and writes only to stdout or to
 // the user's cache and data directories (outside the repository); `zip-logs`
@@ -30,6 +30,7 @@
 #include "nvprofile.h"
 #include "run.h"
 #include "start.h"
+#include "translate_cmd.h"
 #include "ziplogs.h"
 
 namespace {
@@ -134,6 +135,9 @@ int wmain(int argc, wchar_t** argv) {
       break;
     case app::Command::Inspect:
       code = app::inspect::run(cli->inspect);
+      break;
+    case app::Command::Translate:
+      code = app::translate_cmd::run(cli->translate);
       break;
     case app::Command::Run: {
       // Read this installation's profile before loading mods. Defer advice

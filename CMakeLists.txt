@@ -581,8 +581,8 @@ if(WIN32)
   target_sources(larp PRIVATE apps/larp/imports.cpp)
   # What the settings menu over the game takes from the program (F10).
   target_sources(larp PRIVATE apps/larp/menu_host.cpp)
-  # `larp inspect` (inspect.rs).
-  target_sources(larp PRIVATE apps/larp/inspect.cpp)
+  # `larp inspect` (inspect.rs) and `larp translate` (translate.rs).
+  target_sources(larp PRIVATE apps/larp/inspect.cpp apps/larp/translate_cmd.cpp)
   # The title hooks of mips.rs, subrender.rs and heap_events.rs.
   target_sources(larp PRIVATE apps/larp/mips.cpp apps/larp/mips_layer_rust.cpp apps/larp/subrender.cpp
     apps/larp/subrender_thunks.asm apps/larp/heap_events.cpp)
@@ -876,8 +876,9 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE tests/unit/gpu/heapfeed_test.cpp)
   # apps/larp title hooks (no GPU layer behind them here: apps/larp/layer.h).
   target_sources(larp_unit PRIVATE tests/unit/app/hooks_test.cpp apps/larp/hooks.cpp apps/larp/pieces.cpp apps/larp/copyback.cpp)
-  # `larp inspect` on made images.
-  target_sources(larp_unit PRIVATE tests/unit/apps/inspect_test.cpp apps/larp/inspect.cpp)
+  # `larp inspect` on made images, and `larp translate` on synthetic containers and catalogs.
+  target_sources(larp_unit PRIVATE tests/unit/apps/inspect_test.cpp apps/larp/inspect.cpp
+    tests/unit/apps/translate_test.cpp apps/larp/translate_cmd.cpp)
   # apps/larp mips, subrender and heap_events (a stand-in layer in the tests).
   target_sources(larp_unit PRIVATE tests/unit/apps/title_hooks_test.cpp tests/unit/apps/heap_events_test.cpp
     apps/larp/mips.cpp apps/larp/subrender.cpp apps/larp/subrender_thunks.asm apps/larp/heap_events.cpp)
