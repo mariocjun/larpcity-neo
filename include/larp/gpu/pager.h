@@ -327,6 +327,7 @@ struct ParkStats {
 [[nodiscard]] u32 fail_epoch(usize cls) noexcept;
 [[nodiscard]] u32 park_waiters() noexcept;
 [[nodiscard]] ParkStats park_stats() noexcept;
+void set_park_timeout_ms_for_tests(u32 ms) noexcept;
 
 }  // namespace detail
 

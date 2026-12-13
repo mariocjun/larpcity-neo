@@ -987,6 +987,127 @@ TEST(gpu_pager_park_non_parking_render_thread_never_sleeps) {
   CHECK(pd::breaches() == 0);
 }
 
+TEST(gpu_pager_park_wake_during_wait_rechecks_predicate_and_allocates) {
+  // When a caller parks in WaitOnAddress on the fast-fail path and free_map
+  // releases the needed space before WaitOnAddress returns (either via
+  // WakeByAddressAll or right before timeout), that same alloc_map call must
+  // recheck the admission predicate, retry the allocation path, and succeed.
+  ScopedParkEnv env("1");
+
+  // 1) Budget saturation: caller parks waiting on g_free_epoch, free_map frees
+  //    the chunk while the caller is parked, and the parked alloc_map succeeds.
+  {
+    MtArena a(2, kPage);
+    REQUIRE(a.base != 0);
+    pd::set_park_timeout_ms_for_tests(1000);
+
+    Map held(0, 1, {kPage});
+    REQUIRE(pg::alloc_map(held.bytes));
+    CHECK(pd::free_bytes_mirror() == 0);
+
+    Map req(0, 1, {kPage});
+    std::atomic<bool> ok{false};
+    std::thread waiter([&] { ok.store(pg::alloc_map(req.bytes), std::memory_order_release); });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pd::park_waiters() == 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    REQUIRE(pd::park_waiters() == 1);
+
+    pg::free_map(held.bytes);
+    waiter.join();
+
+    const pd::ParkStats st = pd::park_stats();
+    CHECK(ok.load(std::memory_order_acquire));
+    CHECK(req.at(0) == a.base);
+    CHECK(st.park_waits == 1 && st.park_wakes == 1);
+    CHECK(st.fast_refusals == 0);
+    CHECK(pd::park_waiters() == 0);
+
+    pg::free_map(req.bytes);
+    CHECK(g_mt_title.used == 0 && pd::breaches() == 0);
+  }
+
+  // 2) Per-size-class buddy fragmentation: first 2-page ask stamps fail_epoch;
+  //    second 2-page ask parks on the fast-fail path; freeing the coalescing
+  //    neighbor page while parked lets that second ask wake and succeed.
+  {
+    MtArena frag(4, 4 * kPage);
+    REQUIRE(frag.base != 0);
+    Map p0(0, 1, {kPage});
+    Map p1(0, 1, {kPage});
+    Map p2(0, 1, {kPage});
+    Map p3(0, 1, {kPage});
+    REQUIRE(pg::alloc_map(p0.bytes) && pg::alloc_map(p1.bytes) && pg::alloc_map(p2.bytes) && pg::alloc_map(p3.bytes));
+    pg::free_map(p0.bytes);
+    pg::free_map(p2.bytes);
+
+    // Stamp fail_epoch for 2-page order-1 blocks without sleeping 1000 ms.
+    pd::set_park_timeout_ms_for_tests(1);
+    Map prime(0, 1, {2 * kPage});
+    CHECK(!pg::alloc_map(prime.bytes));
+    REQUIRE(pd::fail_epoch(pd::chunk_size_class(2 * kPage, true)) == pd::free_epoch());
+
+    pd::set_park_timeout_ms_for_tests(1000);
+    Map two(0, 1, {2 * kPage});
+    std::atomic<bool> ok{false};
+    std::thread waiter([&] { ok.store(pg::alloc_map(two.bytes), std::memory_order_release); });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pd::park_waiters() == 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    REQUIRE(pd::park_waiters() == 1);
+
+    // Freeing p1 coalesces [0, 1] into a 2-page block and wakes the waiter.
+    pg::free_map(p1.bytes);
+    waiter.join();
+
+    CHECK(ok.load(std::memory_order_acquire));
+    CHECK(two.at(0) == frag.base);
+    pg::free_map(two.bytes);
+    pg::free_map(p3.bytes);
+    CHECK(g_mt_title.used == 0 && pd::breaches() == 0);
+  }
+
+  // 3) Freeing an insufficient smaller chunk wakes the parked caller, rechecks
+  //    the predicate, sees it still fails, and refuses without taking locks.
+  {
+    MtArena small_free(4, 2 * kPage);
+    REQUIRE(small_free.base != 0);
+    pd::set_park_timeout_ms_for_tests(1000);
+
+    Map m1(0, 1, {kPage});
+    Map m2(0, 1, {kPage});
+    REQUIRE(pg::alloc_map(m1.bytes) && pg::alloc_map(m2.bytes));
+    const u64 locks_before = g_mt_title.lock_acquisitions.load(std::memory_order_relaxed);
+
+    Map ask_two(0, 1, {2 * kPage});
+    std::atomic<bool> ok{true};
+    std::thread waiter([&] { ok.store(pg::alloc_map(ask_two.bytes), std::memory_order_release); });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pd::park_waiters() == 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    REQUIRE(pd::park_waiters() == 1);
+
+    // Only 1 page is freed; ask_two needs 2 pages.
+    pg::free_map(m1.bytes);
+    waiter.join();
+
+    const pd::ParkStats st = pd::park_stats();
+    CHECK(!ok.load(std::memory_order_acquire));
+    CHECK(st.park_waits == 1 && st.park_wakes == 1 && st.fast_refusals == 1);
+    // free_map(m1) took the title lock once; the fast-failing waiter took zero.
+    CHECK(g_mt_title.lock_acquisitions.load(std::memory_order_relaxed) == locks_before + 1);
+
+    pg::free_map(m2.bytes);
+    CHECK(g_mt_title.used == 0 && pd::breaches() == 0);
+  }
+}
+
 TEST(gpu_pager_park_concurrent_50k_cycles_zero_lost_wakeups) {
   // (d) 50,000+ concurrent producer/consumer cycles on a capacity-1 saturated
   // pool proving 0 lost wakeups under WaitOnAddress / WakeByAddressAll.

@@ -67,6 +67,7 @@ std::atomic<u64> g_fast_refusals{0};
 std::atomic<u64> g_park_waits{0};
 std::atomic<u64> g_park_wakes{0};
 std::atomic<u64> g_wake_broadcasts{0};
+std::atomic<u32> g_park_timeout_ms{kParkTimeoutMs};
 
 constexpr u8 kFailRoom = 0;
 constexpr u8 kFailBudget = 1;
@@ -122,7 +123,8 @@ void park_on_epoch(u32 seen) noexcept {
   g_park_waiters.fetch_add(1, std::memory_order_seq_cst);
   if (g_free_epoch.load(std::memory_order_seq_cst) == seen) {
     g_park_waits.fetch_add(1, std::memory_order_relaxed);
-    (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), kParkTimeoutMs);
+    const u32 timeout_ms = g_park_timeout_ms.load(std::memory_order_relaxed);
+    (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), timeout_ms);
     if (g_free_epoch.load(std::memory_order_acquire) != seen) {
       g_park_wakes.fetch_add(1, std::memory_order_relaxed);
     }
@@ -906,6 +908,7 @@ ParkStats park_stats() noexcept {
       .wake_broadcasts = g_wake_broadcasts.load(std::memory_order_relaxed),
   };
 }
+void set_park_timeout_ms_for_tests(u32 ms) noexcept { g_park_timeout_ms.store(ms, std::memory_order_relaxed); }
 
 void reset() {
   {
@@ -941,6 +944,7 @@ void reset() {
   g_park_waits.store(0, std::memory_order_relaxed);
   g_park_wakes.store(0, std::memory_order_relaxed);
   g_wake_broadcasts.store(0, std::memory_order_relaxed);
+  g_park_timeout_ms.store(kParkTimeoutMs, std::memory_order_relaxed);
   if (g_park_waiters.load(std::memory_order_acquire) > 0) {
     (void)bump_free_epoch();
     wake_parked_waiters();
@@ -1103,14 +1107,16 @@ bool alloc_map(u8* map) {
                   ? classify_fast_fail(map, virtuals, count, total, seen)
                   : FastFailVerdict{};
           if (recheck.failed) {
-            note_fast_refusal(recheck);
             g_park_waits.fetch_add(1, std::memory_order_relaxed);
-            (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), kParkTimeoutMs);
-            if (g_free_epoch.load(std::memory_order_acquire) != seen) {
+            const u32 timeout_ms = g_park_timeout_ms.load(std::memory_order_relaxed);
+            (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), timeout_ms);
+            const u32 post_epoch = g_free_epoch.load(std::memory_order_acquire);
+            if (post_epoch != seen) {
               g_park_wakes.fetch_add(1, std::memory_order_relaxed);
             }
             g_park_waiters.fetch_sub(1, std::memory_order_seq_cst);
-            return false;
+            seen = post_epoch;
+            break;
           }
           g_park_waiters.fetch_sub(1, std::memory_order_seq_cst);
           seen = recheck_epoch;
