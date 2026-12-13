@@ -14,6 +14,7 @@
 
 #include "larp/core/log.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/perf_flags.h"
 #include "larp/gpu/queue.h"
 
@@ -30,6 +31,7 @@ using Range = std::pair<usize, usize>;
 constexpr std::string_view kModule = "larp_gpu::heapfeed";
 
 HeapfeedHooks g_hooks;
+std::atomic<u8> g_coalesce_switch{0};
 
 // Whether the title-side hooks are all in (hooked).
 std::atomic<bool> g_hooked{false};
@@ -73,11 +75,29 @@ struct Feed {
   std::optional<Heap> heap;
   std::vector<Queued> queued;
   usize head = 0;  // Moved-from prefix. Always leave a live back() for push_queued or empty the vector.
+  std::vector<SmallWrite> pending_small;
+  u64 pending_min_at = ~u64{0};
+  u64 pending_max_end = 0;
+  std::vector<CoalescedBlock> coalesced_blocks;
+  std::vector<u8> scratch;
+  std::vector<u8> block_buf;
   Staging staging{kStagingName, uploads_made};
   // The ranges the card alone writes, [from, to), sorted and apart
   // (cards_own).
   std::vector<Range> cards_own;
 
+  void reset_pending_bounds() noexcept {
+    pending_min_at = ~u64{0};
+    pending_max_end = 0;
+  }
+  void recompute_pending_bounds() noexcept {
+    reset_pending_bounds();
+    for (const SmallWrite& w : pending_small) {
+      pending_min_at = std::min(pending_min_at, w.at);
+      pending_max_end = std::max(pending_max_end, w.at + u64{w.len});
+    }
+  }
+  std::expected<void, Want> flush_pending(std::optional<Made>& made);
   void push_queued(Kept buffer, u64 offset, std::optional<usize> arena, u64 at, u64 len);
   std::expected<void, Want> queue(usize start, usize from, usize to, std::optional<Made>& made);
 };
@@ -149,6 +169,75 @@ void Feed::push_queued(Kept buffer, u64 offset, std::optional<usize> arena, u64 
   if (was_empty) g_queued.store(true, std::memory_order_release);
 }
 
+std::expected<void, Want> Feed::flush_pending(std::optional<Made>& made) {
+  if (pending_small.empty()) return {};
+  if (!heap) {
+    pending_small.clear();
+    reset_pending_bounds();
+    scratch.clear();
+    return {};
+  }
+  const usize heap_start = heap->start;
+  // Keep gap bridging disabled while cards_own is empty (before the first
+  // frame-heap flip registers GPU-written heaps 4 & 5) so CPU-side gap reads
+  // can never overwrite GPU-owned ranges.
+  const u64 max_gap = cards_own.empty() ? 0 : kCoalesceGap;
+  std::vector<SmallWrite> writes = std::move(pending_small);
+  pending_small.clear();
+  std::vector<CoalescedBlock> blocks = std::move(coalesced_blocks);
+  coalesced_blocks.clear();
+  coalesce_spans_into(writes, heap_start, cards_own, max_gap, kMaxSpanBytes, kMaxBridgedGapBytes, blocks);
+
+  for (const CoalescedBlock& block : blocks) {
+    const usize block_len = static_cast<usize>(block.end - block.start);
+    auto piece = staging.cut_from(static_cast<u64>(block_len), made);
+    if (!piece) {
+      clip_unflushed_writes(writes, block.first, block.start, block.count);
+      pending_small = std::move(writes);
+      recompute_pending_bounds();
+      blocks.clear();
+      coalesced_blocks = std::move(blocks);
+      return std::unexpected(piece.error());
+    }
+    const std::span<SmallWrite> group(writes.data() + block.first, block.count);
+    if (!block.has_overlap) {
+      u64 cursor = block.start;
+      for (const SmallWrite& w : group) {
+        if (w.at > cursor) {
+          const usize gap_len = static_cast<usize>(w.at - cursor);
+          const usize dst_off = static_cast<usize>(cursor - block.start);
+          take(heap_start + static_cast<usize>(cursor), piece->data + dst_off, gap_len);
+        }
+        const usize dst_off = static_cast<usize>(w.at - block.start);
+        const usize len = usize{w.len};
+        std::memcpy(piece->data + dst_off, scratch.data() + usize{w.scratch_off}, len);
+        cursor = w.at + u64{w.len};
+      }
+    } else {
+      assemble_block(block.start, block.end, group, scratch, block_buf, [&](u64 gap_at, std::span<u8> dst) {
+        take(heap_start + static_cast<usize>(gap_at), dst.data(), dst.size());
+      });
+      std::memcpy(piece->data, block_buf.data(), block_len);
+    }
+    push_queued(std::move(piece->buffer), piece->offset, piece->arena, block.start, static_cast<u64>(block_len));
+  }
+
+  writes.clear();
+  if (writes.capacity() > 65536) writes.shrink_to_fit();
+  pending_small = std::move(writes);
+  reset_pending_bounds();
+  blocks.clear();
+  if (blocks.capacity() > 65536) blocks.shrink_to_fit();
+  coalesced_blocks = std::move(blocks);
+  scratch.clear();
+  if (scratch.capacity() > kScratchCap) scratch.shrink_to_fit();
+  if (block_buf.capacity() > static_cast<usize>(kMaxSpanBytes)) {
+    block_buf.clear();
+    block_buf.shrink_to_fit();
+  }
+  return {};
+}
+
 // Title bytes [from, to) of the heap into upload memory, and their copy
 // queued, in this one section of the feed's lock. `made`: upload memory made
 // for this range's Want with the lock let go, taken first; what of it is not
@@ -156,11 +245,33 @@ void Feed::push_queued(Kept buffer, u64 offset, std::optional<usize> arena, u64 
 // the range needs upload memory not yet made, and nothing was taken or
 // queued.
 std::expected<void, Want> Feed::queue(usize start, usize from, usize to, std::optional<Made>& made) {
-  const u64 len = to - from;
+  const usize byte_len = to - from;
+  if (coalesce_enabled() && byte_len <= kSmallMax) {
+    if (pending_over_cap(pending_small.size(), scratch.size(), byte_len)) {
+      if (const auto flushed = flush_pending(made); !flushed) return std::unexpected(flushed.error());
+    }
+    const usize scratch_off = scratch.size();
+    scratch.resize(scratch_off + byte_len, 0);
+    take(from, scratch.data() + scratch_off, byte_len);
+    const u64 at = static_cast<u64>(from - start);
+    pending_min_at = std::min(pending_min_at, at);
+    pending_max_end = std::max(pending_max_end, at + static_cast<u64>(byte_len));
+    pending_small.push_back(SmallWrite{at, static_cast<u32>(scratch_off), static_cast<u32>(byte_len)});
+    if (pending_small.size() == 1) g_queued.store(true, std::memory_order_release);
+    return {};
+  }
+  const u64 rel_from = static_cast<u64>(from - start);
+  const u64 rel_to = static_cast<u64>(to - start);
+  const u64 pad = cards_own.empty() ? 0 : kCoalesceGap;
+  if (!pending_small.empty() &&
+      pending_conflicts(pending_small, pending_min_at, pending_max_end, rel_from, rel_to, pad)) {
+    if (const auto flushed = flush_pending(made); !flushed) return std::unexpected(flushed.error());
+  }
+  const u64 len = static_cast<u64>(byte_len);
   auto piece = staging.cut_from(len, made);
   if (!piece) return std::unexpected(piece.error());
-  take(from, piece->data, to - from);
-  push_queued(std::move(piece->buffer), piece->offset, piece->arena, from - start, len);
+  take(from, piece->data, byte_len);
+  push_queued(std::move(piece->buffer), piece->offset, piece->arena, rel_from, len);
   return {};
 }
 
@@ -193,11 +304,44 @@ void lie_line(f64 frames) {
 std::optional<std::pair<std::vector<Queued>, Kept>> drain(u64 number, usize most = ~usize{0}) {
   const bool cursor = most != ~usize{0} && perf_flags::opt_feed_cursor();
   std::optional<std::pair<std::vector<Queued>, Kept>> out;
+  std::optional<Made> made;
   {
-    const std::lock_guard guard(g_feed_mu);
+    std::unique_lock guard(g_feed_mu);
     Feed& feed = g_feed;
-    g_queued.store(false, std::memory_order_release);
-    if (feed.queued.empty()) return std::nullopt;
+    for (;;) {
+      const auto held = std::chrono::steady_clock::now();
+      const auto flushed = feed.flush_pending(made);
+      if (flushed) {
+        count(kHeldUs, static_cast<u64>(
+                           std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - held)
+                               .count()));
+        break;
+      }
+      const Want want = flushed.error();
+      guard.unlock();
+      count(kHeldUs, static_cast<u64>(
+                         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - held)
+                             .count()));
+      made.reset();
+      made = want.make();
+      if (made) {
+        guard.lock();
+        continue;
+      }
+      no_upload_memory();
+      guard.lock();
+      if (!feed.pending_small.empty()) {
+        compact_pending_writes(feed.pending_small, feed.scratch);
+      }
+      break;
+    }
+    const bool has_pending = !feed.pending_small.empty();
+    g_queued.store(has_pending, std::memory_order_release);
+    if (feed.queued.empty()) {
+      guard.unlock();
+      made.reset();
+      return std::nullopt;
+    }
     std::vector<Queued> copies;
     const auto first = feed.queued.begin() + static_cast<std::ptrdiff_t>(feed.head);
     if (feed.queued.size() - feed.head <= most) {
@@ -219,9 +363,14 @@ std::optional<std::pair<std::vector<Queued>, Kept>> drain(u64 number, usize most
       g_queued.store(true, std::memory_order_release);
     }
     take_queued_pieces(copies, [&](std::optional<usize> arena) { feed.staging.taken(arena, number); });
-    if (!feed.heap) return std::nullopt;
+    if (!feed.heap) {
+      guard.unlock();
+      made.reset();
+      return std::nullopt;
+    }
     out.emplace(std::move(copies), feed.heap->buffer);
   }
+  made.reset();
   if (g_hooks.cardzones_times != nullptr && g_hooks.cardzones_times()) {
     const std::array<u64, 10> counts = detail::lie(out->first);
     for (usize i = 0; i < counts.size(); ++i) g_lie[i].fetch_add(counts[i], std::memory_order_relaxed);
@@ -230,6 +379,26 @@ std::optional<std::pair<std::vector<Queued>, Kept>> drain(u64 number, usize most
 }
 
 }  // namespace
+
+bool coalesce_enabled() {
+  const u8 cached = g_coalesce_switch.load(std::memory_order_acquire);
+  if (cached != 0) return cached == 2;
+  std::optional<std::string> raw = neo::var("LARP_NEO_HEAP_COALESCE");
+  std::string_view name = "LARP_NEO_HEAP_COALESCE";
+  if (!raw) {
+    raw = neo::var("LARP_HEAP_COALESCE");
+    if (raw) name = "LARP_HEAP_COALESCE";
+  }
+  const bool on = neo::asked_on(raw ? std::optional<std::string_view>(*raw) : std::nullopt);
+  u8 expected = 0;
+  if (g_coalesce_switch.compare_exchange_strong(expected, on ? u8{2} : u8{1}, std::memory_order_acq_rel)) {
+    neo::say(Level::Info, "larp_gpu::neo",
+             std::format("neo: small fed-heap writes coalesced before upload (upstream #936; {}, off unless 1) on={}",
+                         name, on ? "true" : "false"));
+    return on;
+  }
+  return expected == 2;
+}
 
 void set_heapfeed_hooks(const HeapfeedHooks& hooks) noexcept { g_hooks = hooks; }
 HeapfeedHooks heapfeed_hooks() noexcept { return g_hooks; }
@@ -493,6 +662,136 @@ void install() {
 
 namespace detail {
 
+bool intersects_sorted(usize from, usize to, std::span<const std::pair<usize, usize>> skip) noexcept {
+  const auto it = std::ranges::partition_point(skip, [from](const std::pair<usize, usize>& r) { return r.second <= from; });
+  return it != skip.end() && it->first < to;
+}
+
+void coalesce_spans_into(std::span<SmallWrite> writes, usize heap_start,
+                         std::span<const std::pair<usize, usize>> cards_own, u64 max_gap, u64 max_span,
+                         u64 max_total_gap, std::vector<CoalescedBlock>& out) {
+  out.clear();
+  if (writes.empty()) return;
+  std::ranges::sort(writes, [](const SmallWrite& a, const SmallWrite& b) {
+    return a.at != b.at ? a.at < b.at : a.scratch_off < b.scratch_off;
+  });
+  u64 bridged_gap_total = 0;
+  const u64 large_gap_budget = (max_total_gap / 4) * 3;
+  for (usize idx = 0; idx < writes.size(); ++idx) {
+    const SmallWrite w = writes[idx];
+    const u64 w_end = w.at + u64{w.len};
+    bool merged = false;
+    if (!out.empty()) {
+      CoalescedBlock& last = out.back();
+      if (w.at < last.end) {
+        if (w_end > last.end) last.end = w_end;
+        last.count += 1;
+        last.has_overlap = true;
+        merged = true;
+      } else if (w.at == last.end) {
+        if (w_end - last.start <= max_span) {
+          last.end = w_end;
+          last.count += 1;
+          merged = true;
+        }
+      } else {
+        const u64 gap = w.at - last.end;
+        const u64 gap_cap = gap <= 64 ? max_total_gap : large_gap_budget;
+        const u64 next_bridged = bridged_gap_total > ~u64{0} - gap ? ~u64{0} : bridged_gap_total + gap;
+        if (max_gap > 0 && gap <= max_gap && w_end - last.start <= max_span && next_bridged <= gap_cap) {
+          const usize end_off = static_cast<usize>(last.end);
+          const usize at_off = static_cast<usize>(w.at);
+          const usize gap_from = heap_start > ~usize{0} - end_off ? ~usize{0} : heap_start + end_off;
+          const usize gap_to = heap_start > ~usize{0} - at_off ? ~usize{0} : heap_start + at_off;
+          if (!intersects_sorted(gap_from, gap_to, cards_own)) {
+            bridged_gap_total = next_bridged;
+            last.end = w_end;
+            last.count += 1;
+            merged = true;
+          }
+        }
+      }
+    }
+    if (!merged) {
+      out.push_back(CoalescedBlock{w.at, w_end, idx, 1, false});
+    }
+  }
+  const u64 cap = std::max<u64>(max_span, 1);
+  const bool any_oversized = std::ranges::any_of(out, [cap](const CoalescedBlock& b) { return b.end - b.start > cap; });
+  if (any_oversized) {
+    std::vector<CoalescedBlock> split;
+    split.reserve(out.size());
+    for (const CoalescedBlock& b : out) {
+      if (b.end - b.start <= cap) {
+        split.push_back(b);
+      } else {
+        u64 cur = b.start;
+        while (cur < b.end) {
+          const u64 next = cur > b.end - cap ? b.end : cur + cap;
+          split.push_back(CoalescedBlock{cur, next, b.first, b.count, b.has_overlap});
+          cur = next;
+        }
+      }
+    }
+    out = std::move(split);
+  }
+}
+
+void compact_pending_writes(std::span<SmallWrite> pending, std::vector<u8>& scratch) {
+  if (pending.empty()) {
+    scratch.clear();
+    return;
+  }
+  std::ranges::sort(pending, [](const SmallWrite& a, const SmallWrite& b) { return a.scratch_off < b.scratch_off; });
+  usize new_off = 0;
+  for (SmallWrite& w : pending) {
+    const usize old_off = usize{w.scratch_off};
+    const usize len = usize{w.len};
+    if (old_off != new_off) {
+      std::memmove(scratch.data() + new_off, scratch.data() + old_off, len);
+    }
+    w.scratch_off = static_cast<u32>(new_off);
+    new_off += len;
+  }
+  scratch.resize(new_off);
+}
+
+bool pending_conflicts(std::span<const SmallWrite> pending, u64 min_at, u64 max_end, u64 rel_from, u64 rel_to,
+                       u64 pad) noexcept {
+  const u64 lo = rel_from >= pad ? rel_from - pad : 0;
+  const u64 hi = rel_to > ~u64{0} - pad ? ~u64{0} : rel_to + pad;
+  if (lo >= max_end || hi <= min_at) return false;
+  return std::ranges::any_of(pending, [lo, hi](const SmallWrite& w) { return w.at < hi && (w.at + u64{w.len}) > lo; });
+}
+
+void clip_unflushed_writes(std::vector<SmallWrite>& writes, usize first_unflushed, u64 clip_start,
+                           usize clip_group_count) {
+  if (first_unflushed > 0) {
+    const usize drop_n = std::min(first_unflushed, writes.size());
+    writes.erase(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(drop_n));
+  }
+  const usize group_end = std::min(clip_group_count, writes.size());
+  bool any_empty = false;
+  for (usize i = 0; i < group_end; ++i) {
+    SmallWrite& w = writes[i];
+    const u64 end = w.at + u64{w.len};
+    if (end <= clip_start) {
+      w.len = 0;
+      any_empty = true;
+    } else if (w.at < clip_start) {
+      const u32 trim = static_cast<u32>(clip_start - w.at);
+      w.at = clip_start;
+      w.scratch_off += trim;
+      w.len -= trim;
+    }
+  }
+  if (any_empty) {
+    writes.erase(std::remove_if(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(group_end),
+                                [](const SmallWrite& w) { return w.len == 0; }),
+                 writes.begin() + static_cast<std::ptrdiff_t>(group_end));
+  }
+}
+
 OutsidePieces outside(usize from, usize to, std::span<const std::pair<usize, usize>> skip) {
   OutsidePieces out;
   if (from >= to) return out;
@@ -623,6 +922,7 @@ void reset() {
   for (auto& c : g_lie) c.store(0, std::memory_order_relaxed);
   g_transient[0].store(0, std::memory_order_relaxed);
   g_transient[1].store(0, std::memory_order_relaxed);
+  g_coalesce_switch.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace detail
