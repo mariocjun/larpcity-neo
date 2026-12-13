@@ -111,11 +111,20 @@ struct Stats {
 #if defined(_WIN32)
 struct _CONTEXT;
 namespace larp::console_insn {
+// Configures in-place patching of monitorx/mwaitx on hosts whose CPUID lacks
+// MONITORX/MWAITX (Intel), unless LARP_PATCH_WAITS=0.
+void configure() noexcept;
 // For the vectored handler, on the faulting thread with its context: does
 // the work of the instruction at Rip if it is one of these. -1
 // (EXCEPTION_CONTINUE_EXECUTION) with `ctx` advanced, or 0 with `ctx`
 // unchanged (memory that may not be written, or not ours).
 [[nodiscard]] int emulate(_CONTEXT* ctx) noexcept;
+[[nodiscard]] u64 wait_sites_patched() noexcept;
+[[nodiscard]] u64 wait_sites_refused() noexcept;
+
+namespace detail {
+void set_patch_waits_for_test(bool on, bool allow_any_code) noexcept;
+}  // namespace detail
 
 }  // namespace larp::console_insn
 #endif

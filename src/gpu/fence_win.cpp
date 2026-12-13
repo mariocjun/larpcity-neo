@@ -29,6 +29,7 @@ struct Fence {
   // blocked. Changed only while holding `mu`.
   std::atomic<usize> blocked{0};
 };
+static_assert(std::atomic<u64>::is_always_lock_free && sizeof(std::atomic<u64>) == sizeof(u64));
 
 Fence& fence_of(This self) { return *reinterpret_cast<Fence*>(const_cast<object::Object*>(self)); }
 
@@ -134,6 +135,7 @@ void set(This self, u64 v) {
   {
     std::lock_guard lock(f.mu);
     f.value.store(v, std::memory_order_release);
+    ::WakeByAddressAll(&f.value);
     if (const auto reached = g_reached.load(std::memory_order_acquire)) reached(reinterpret_cast<uptr>(self), v);
     std::erase_if(f.waiters, [&](const std::pair<u64, HANDLE>& w) {
       if (w.first > v) return false;

@@ -186,6 +186,43 @@ TEST(gpu_fence_null_event_loses_no_signal) {
   CHECK(at<u32 (*)(ob::This)>(f, 2)(f) == 0);
 }
 
+TEST(gpu_fence_set_wakes_wait_on_address_at_gpu_address) {
+  const ob::This f = new_fence(0);
+  REQUIRE(f != nullptr);
+  const u64 gpu_addr = at<u64 (*)(ob::This)>(f, 12)(f);
+  REQUIRE(gpu_addr != 0 && (gpu_addr & 7) == 0);
+
+  std::atomic<bool> waiting{false};
+  std::atomic<bool> woken_ok{false};
+  std::atomic<long long> elapsed_ms{-1};
+
+  std::thread waiter([&] {
+    u64* const cell = reinterpret_cast<u64*>(static_cast<uptr>(gpu_addr));
+    u64 observed = std::atomic_ref<u64>(*cell).load(std::memory_order_acquire);
+    const auto t0 = std::chrono::steady_clock::now();
+    waiting.store(true, std::memory_order_release);
+    while (observed < 42) {
+      if (!::WaitOnAddress(reinterpret_cast<volatile void*>(cell), &observed, sizeof(observed), 5000)) break;
+      observed = std::atomic_ref<u64>(*cell).load(std::memory_order_acquire);
+    }
+    elapsed_ms.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+        std::memory_order_release);
+    woken_ok.store(observed == 42, std::memory_order_release);
+  });
+
+  while (!waiting.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  short_while();
+  fe::set(f, 42);
+  waiter.join();
+
+  CHECK(woken_ok.load(std::memory_order_acquire));
+  CHECK(elapsed_ms.load(std::memory_order_acquire) < 1000);
+  CHECK(at<u32 (*)(ob::This)>(f, 2)(f) == 0);
+}
+
 TEST(gpu_command_signature_keeps_its_layout) {
   const ob::This dev = gpu::device::device();
   using Create = ob::Hresult (*)(ob::This, const sg::Desc*, ob::This, const ob::Iid*, ob::This*);

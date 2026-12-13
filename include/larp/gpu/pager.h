@@ -301,7 +301,8 @@ inline constexpr usize kBlocksCpu = 0, kBlocksGpu = 1, kSlotsCpu = 2, kSlotsGpu 
 void reset();
 
 // Lock-free fast-fail admission, 85%/75% starve watermark hysteresis, and
-// bounded 2 ms WaitOnAddress parking (LARP_NEO_PAGER_PARK=1).
+// optional bounded 2 ms WaitOnAddress parking (LARP_NEO_PAGER_PARK=1 or
+// non-parking LARP_NEO_PAGER_FASTFAIL=1).
 inline constexpr usize kSizeClasses = 32 + kMaxOrder + 1;
 inline constexpr u32 kParkTimeoutMs = 2;
 
@@ -335,6 +336,7 @@ struct ParkStats {
 };
 
 [[nodiscard]] bool park_enabled();
+[[nodiscard]] bool fastfail_enabled();
 [[nodiscard]] u64 free_bytes_mirror() noexcept;
 [[nodiscard]] u32 free_epoch() noexcept;
 [[nodiscard]] u32 fail_epoch(usize cls) noexcept;

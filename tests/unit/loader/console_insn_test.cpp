@@ -127,3 +127,43 @@ TEST(emulate_clwb_is_jumped_over_then_replaced) {
   CHECK((stats().logged_kinds & kind(OpKind::Clwb).second) != 0);
   }).join();
 }
+
+TEST(emulate_patches_monitorx_and_mwaitx_in_place_across_boundaries) {
+  std::thread([] {
+    detail::set_patch_waits_for_test(true, true);
+    Pages code_pages(0x1000, PAGE_EXECUTE_READ);
+    DWORD old = 0;
+    REQUIRE(VirtualProtect(code_pages.p, code_pages.size, PAGE_EXECUTE_READWRITE, &old) != 0);
+    // 1) Aligned 8-byte span: monitorx (0F 01 FA) -> nop dword [rax] (0F 1F 00)
+    const u64 rip_mon = code(code_pages, 0x102, {0x0F, 0x01, 0xFA, 0x90});
+    // 2) Crosses 8-byte boundary inside 16-byte span (offset 0x117 -> 7..9): mwaitx (0F 01 FB) -> pause; nop (F3 90 90)
+    const u64 rip_mw16 = code(code_pages, 0x117, {0x0F, 0x01, 0xFB, 0x90});
+    // 3) Crosses 16-byte boundary (offset 0x12F -> 15..17): refused for atomic patch, emulated instead
+    const u64 rip_cross16 = code(code_pages, 0x12F, {0x0F, 0x01, 0xFB, 0x90});
+    REQUIRE(VirtualProtect(code_pages.p, code_pages.size, PAGE_EXECUTE_READ, &old) != 0);
+
+    CONTEXT c1 = ctx_at(rip_mon);
+    REQUIRE(emulate(&c1) == -1);
+    CHECK(c1.Rip == rip_mon + 3);
+    CHECK(code_pages.p[0x102] == 0x0F && code_pages.p[0x103] == 0x1F && code_pages.p[0x104] == 0x00);
+
+    // Racing thread faulting on old monitorx sees patched bytes and resumes at rip_mon without advancing:
+    CONTEXT c1_race = ctx_at(rip_mon);
+    REQUIRE(emulate(&c1_race) == -1);
+    CHECK(c1_race.Rip == rip_mon);
+
+    CONTEXT c2 = ctx_at(rip_mw16);
+    REQUIRE(emulate(&c2) == -1);
+    CHECK(c2.Rip == rip_mw16 + 3);
+    CHECK(code_pages.p[0x117] == 0xF3 && code_pages.p[0x118] == 0x90 && code_pages.p[0x119] == 0x90);
+
+    CONTEXT c3 = ctx_at(rip_cross16);
+    REQUIRE(emulate(&c3) == -1);
+    CHECK(c3.Rip == rip_cross16 + 3);
+    CHECK(code_pages.p[0x12F] == 0x0F && code_pages.p[0x130] == 0x01 && code_pages.p[0x131] == 0xFB);
+
+    CHECK(wait_sites_patched() == 2);
+    CHECK(wait_sites_refused() == 1);
+    detail::set_patch_waits_for_test(false, false);
+  }).join();
+}

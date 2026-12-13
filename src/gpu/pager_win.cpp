@@ -51,9 +51,11 @@ std::atomic<u64> g_breaches{0};
 // Bytes of the arena committed now.
 std::atomic<u64> g_committed{0};
 
-// LARP_NEO_PAGER_PARK switch and lock-free admission / futex parking state.
+// LARP_NEO_PAGER_PARK / LARP_NEO_PAGER_FASTFAIL switches and lock-free admission / futex parking state.
 neo::Switch g_park_switch{0};
 std::atomic<u8> g_park_said{0};
+neo::Switch g_fastfail_switch{0};
+std::atomic<u8> g_fastfail_said{0};
 std::mutex g_park_switch_mu;
 
 alignas(64) std::atomic<bool> g_arena_opened{false};
@@ -91,7 +93,32 @@ constexpr u8 kFailSlotBudget = 2;
   return on;
 }
 
-[[nodiscard]] bool caller_may_park() noexcept {
+[[nodiscard]] bool read_fastfail_switch() {
+  if (const u8 v = g_fastfail_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::lock_guard lock(g_park_switch_mu);
+  if (const u8 v = g_fastfail_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::optional<std::string> raw = neo::var("LARP_NEO_PAGER_FASTFAIL");
+  const bool on = neo::asked_on(raw ? std::optional<std::string_view>(*raw) : std::nullopt);
+  const u8 state = on ? 2 : 1;
+  if (raw.has_value() &&
+      (g_fastfail_said.exchange(state, std::memory_order_acq_rel) != state || neo::neo_calls().say != nullptr)) {
+    neo::say(Level::Info, "larp_gpu::neo",
+             std::format("neo: lock-free pager fast-fail admission without thread parking "
+                         "(LARP_NEO_PAGER_FASTFAIL, off unless 1) on={}",
+                         on));
+  }
+  g_fastfail_switch.store(state, std::memory_order_release);
+  return on;
+}
+
+[[nodiscard]] bool admission_enabled() {
+  const bool park = read_park_switch();
+  const bool fast = read_fastfail_switch();
+  return park || fast;
+}
+
+[[nodiscard]] bool caller_may_park() {
+  if (!read_park_switch()) return false;
   const auto fn = g_hooks.may_park;
   return fn == nullptr || fn();
 }
@@ -654,7 +681,7 @@ void lower_budget() {
   }
   write64(t.budget, asked);
   g_budget_from.store(from, std::memory_order_relaxed);
-  if (read_park_switch()) (void)bump_free_epoch();
+  if (admission_enabled()) (void)bump_free_epoch();
   const auto mb = [&](usize k) {
     std::string out;
     for (usize i = 0; i < kCategories; ++i) {
@@ -896,6 +923,7 @@ u64 breaches() noexcept { return g_breaches.load(std::memory_order_relaxed); }
 u64 committed_bytes() noexcept { return g_committed.load(std::memory_order_relaxed); }
 
 bool park_enabled() { return read_park_switch(); }
+bool fastfail_enabled() { return read_fastfail_switch(); }
 u64 free_bytes_mirror() noexcept { return g_free_bytes.load(std::memory_order_acquire); }
 u32 free_epoch() noexcept { return g_free_epoch.load(std::memory_order_acquire); }
 u32 fail_epoch(usize cls) noexcept {
@@ -935,6 +963,7 @@ void reset() {
   g_breaches.store(0, std::memory_order_relaxed);
   g_committed.store(0, std::memory_order_relaxed);
   g_park_switch.store(0, std::memory_order_release);
+  g_fastfail_switch.store(0, std::memory_order_release);
   g_arena_opened.store(false, std::memory_order_release);
   g_free_bytes.store(0, std::memory_order_release);
   g_budget_free_bytes.store(0, std::memory_order_release);
@@ -984,7 +1013,7 @@ void install(const Title& where, bool (*in_flight)(usize, usize), std::optional<
 }
 
 void open(usize base, usize len) {
-  (void)read_park_switch();
+  (void)admission_enabled();
   const u32 pages = static_cast<u32>(len / kPage);
   g_reserved.store(len, std::memory_order_relaxed);
   g_arena[0].store(base, std::memory_order_relaxed);
@@ -1023,7 +1052,7 @@ void not_reserved(usize len) {
 }
 
 bool alloc_map(u8* map) {
-  if (!read_park_switch()) {
+  if (!admission_enabled()) {
     const Locked t;
     const usize virtuals = map[0], physicals = map[1];
     const usize count = virtuals + physicals;
@@ -1099,6 +1128,7 @@ bool alloc_map(u8* map) {
       if (initial.failed) {
         if (!caller_may_park()) {
           note_fast_refusal(initial);
+          YieldProcessor();
           return false;
         }
         for (u32 attempt = 0; attempt < 4; ++attempt) {
@@ -1236,7 +1266,7 @@ bool alloc_map(u8* map) {
 }
 
 void free_map(u8* map) {
-  const bool park = read_park_switch();
+  const bool admit = admission_enabled();
   bool should_wake = false;
   {
     const Locked t;
@@ -1279,7 +1309,7 @@ void free_map(u8* map) {
       add(gpu ? kFreedGpu : kFreedCpu, 1);
       if (gpu) texevents::unmapped(at, static_cast<usize>(bytes));
     }
-    if (park) {
+    if (admit) {
       const u64 used_now = t.used();
       const u64 budget_now = t.budget();
       if (budget_now > 0) {
@@ -1301,7 +1331,7 @@ void free_map(u8* map) {
 
 void line(f64 frames) {
   if (g_arena[1].load(std::memory_order_relaxed) == 0) return;
-  if (read_park_switch()) {
+  if (admission_enabled()) {
     (void)bump_free_epoch();
     wake_parked_waiters();
   }

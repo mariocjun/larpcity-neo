@@ -220,6 +220,12 @@ constexpr Hooks HOOKS[] = {Hooks{
     .post_frame_token = fn(0x248'44D0,
                            B(0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04),
                            U(7)),
+    .fence_wait = FenceWait{
+        // Eight pushes and `sub rsp, 58h`.
+        .wait = fn(0x4FB'0AD0,
+                   B(0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58)),
+        .default_compare = 0x10'A330,
+    },
     .global_tables = GlobalTables{
         // Each begins with four pushes (r15, r14, r13, r12).
         .binds = {{

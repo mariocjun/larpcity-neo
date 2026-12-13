@@ -1045,6 +1045,12 @@ LARP_GAME_STRUCT(SpatialAudioInit, LARP_GAME_HOOKS_SPATIAL_AUDIO_INIT_FIELDS);
   F(view_mode_at, usize)
 LARP_GAME_STRUCT(FirstPerson, LARP_GAME_HOOKS_FIRST_PERSON_FIELDS);
 
+/// The title's fence wait and its default comparison helper.
+#define LARP_GAME_HOOKS_FENCE_WAIT_FIELDS(F) \
+  F(wait, Function)                          \
+  F(default_compare, usize)
+LARP_GAME_STRUCT(FenceWait, LARP_GAME_HOOKS_FENCE_WAIT_FIELDS);
+
 /// The hooks of one build. A part the build has none of is nullopt/nullptr.
 #define LARP_GAME_HOOKS_HOOKS_FIELDS(F)                                       \
   /* BLAKE3 of the original executable, hex. */                               \
@@ -1064,6 +1070,7 @@ LARP_GAME_STRUCT(FirstPerson, LARP_GAME_HOOKS_FIRST_PERSON_FIELDS);
   /* each of its frames, posts the frame's token item to the submit        */ \
   /* thread; token 0 runs the item as WaitFrameEventX(origin).             */ \
   F(post_frame_token, std::optional<Function>)                                \
+  F(fence_wait, std::optional<FenceWait>)                                     \
   F(global_tables, std::optional<GlobalTables>)                               \
   F(descriptor_tables, std::optional<DescriptorTables>)                       \
   F(wcheap, std::optional<WcHeapWrites>)                                      \

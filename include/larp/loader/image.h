@@ -169,12 +169,13 @@ class LoadedImage {
   // pointer into the image may be used afterwards.
   void unload() noexcept;
 
- private:
-  LoadedImage() noexcept = default;
-  void tls_callbacks(u32 reason, void* reserved) const noexcept;
   // Whether [rva, rva + len) lies in one section, and then whether that
   // section is code.
   [[nodiscard]] std::optional<bool> in_code(u32 rva, u32 len) const noexcept;
+
+ private:
+  LoadedImage() noexcept = default;
+  void tls_callbacks(u32 reason, void* reserved) const noexcept;
   [[nodiscard]] std::expected<volatile u64*, SlotError> pointer_slot(u32 rva) const noexcept;
   // Protects and restores each slot on its own: import tables can sit in
   // sections with different protections (delay-load tables in `.didat`).

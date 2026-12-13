@@ -32,6 +32,8 @@ namespace larp::gpu::perf_flags {
 [[nodiscard]] bool record_priority_ab(std::optional<std::string_view> value) noexcept;
 // LARP_OPT_COPY_FEEDER: the fed heap's copies sent between submissions by a thread of their own.
 [[nodiscard]] bool opt_copy_feeder();
+// LARP_OPT_FENCE_WAIT: replace the title's +0x4FB0AD0 fence spin with WaitOnAddress.
+[[nodiscard]] bool opt_fence_wait();
 // Opt-in (1 or on): signal the last copy list before CPU cleanup, and
 // amortize moving the backlog when the feeder takes a prefix.
 [[nodiscard]] bool opt_early_copy_signal();
@@ -48,6 +50,7 @@ enum class Flag : u8 {
   OptReleaseHeld,
   OptSkipUntouchedLists,
   OptCopyFeeder,
+  OptFenceWait,
   OptEarlyCopySignal,
   OptFeedCursor,
   Count,

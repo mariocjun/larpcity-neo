@@ -289,4 +289,19 @@ std::optional<bool> disable_thread_calls(uptr base) noexcept {
   return std::nullopt;
 }
 
+std::optional<bool> in_title_code(uptr at, u32 len) noexcept {
+  Registry& r = registry();
+  const std::unique_lock<std::mutex> guard(r.lock, std::try_to_lock);
+  if (!guard.owns_lock()) return std::nullopt;
+  for (const Mapped& m : r.images) {
+    if (!m.image) continue;
+    const uptr b = m.image->base();
+    const u64 sz = m.image->info().size_of_image;
+    if (at >= b && at - b <= sz && (at - b) + u64{len} <= sz) {
+      return m.image->in_code(static_cast<u32>(at - b), len) == std::optional<bool>(true);
+    }
+  }
+  return false;
+}
+
 }  // namespace larp::threads

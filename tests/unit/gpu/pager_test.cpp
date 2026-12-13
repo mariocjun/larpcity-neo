@@ -1413,3 +1413,52 @@ TEST(gpu_pager_park_abba_4thread_saturated_refusal_benchmark) {
   CHECK(s_lratio.median >= 10.0);
   CHECK(total_b_refusals > 0 && total_b_fast * 100 >= total_b_refusals * 95);
 }
+
+TEST(gpu_pager_fastfail_mode_avoids_title_lock_and_never_parks) {
+  struct ScopedFastFailEnv {
+    ScopedFastFailEnv() {
+      _putenv_s("LARP_NEO_PAGER_PARK", "0");
+      _putenv_s("LARP_NEO_PAGER_FASTFAIL", "1");
+    }
+    ~ScopedFastFailEnv() {
+      _putenv_s("LARP_NEO_PAGER_PARK", "");
+      _putenv_s("LARP_NEO_PAGER_FASTFAIL", "");
+      pd::reset();
+    }
+  } env;
+
+  // Notice hooks.may_park is left nullptr (every thread eligible in PARK mode),
+  // yet FASTFAIL=1 + PARK=0 must NEVER sleep in WaitOnAddress while still
+  // avoiding the title's pager lock on refused retries.
+  Arena a(8, 4 * kPage);
+  REQUIRE(a.base != 0);
+  CHECK(!pd::park_enabled());
+  CHECK(pd::fastfail_enabled());
+
+  Map full(1, 0, {4 * kPage});
+  CHECK(pg::alloc_map(full.bytes));
+  const int locks_saturated = g_title.locks;
+  g_title.starved = 0;
+
+  Map ask(1, 0, {kPage});
+  const auto t0 = std::chrono::steady_clock::now();
+  for (u32 i = 0; i < 20'000; ++i) {
+    CHECK(!pg::alloc_map(ask.bytes));
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  const pd::ParkStats stats = pd::park_stats();
+  CHECK(stats.fast_refusals == 20'000);
+  CHECK(stats.park_waits == 0 && stats.park_wakes == 0 && stats.wake_broadcasts == 0);
+  CHECK(pd::park_waiters() == 0);
+  CHECK(g_title.locks == locks_saturated);
+  CHECK(g_title.starved == 1);
+  CHECK(elapsed_ms < 200);
+
+  pg::free_map(full.bytes);
+  CHECK(g_title.used == 0 && g_title.starved == 0);
+  CHECK(pg::alloc_map(ask.bytes));
+  pg::free_map(ask.bytes);
+  CHECK(pd::breaches() == 0);
+}

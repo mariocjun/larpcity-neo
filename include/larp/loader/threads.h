@@ -21,6 +21,11 @@ namespace larp::threads {
 // one. Fails (false), as on Windows, for an image with static TLS.
 [[nodiscard]] std::optional<bool> disable_thread_calls(uptr base) noexcept;
 
+// Non-blocking check (for vectored exception handling): whether [at, at + len)
+// lies in an executable code section of a mapped title image; nullopt when the
+// image registry lock is currently held by another thread.
+[[nodiscard]] std::optional<bool> in_title_code(uptr at, u32 len) noexcept;
+
 // --- for the loader (image_win.cpp) ---
 
 // A title image was mapped (replaces an earlier one at the same base).

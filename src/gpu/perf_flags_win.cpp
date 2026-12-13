@@ -103,6 +103,11 @@ bool opt_copy_feeder() {
   return answer(Flag::OptCopyFeeder, on);
 }
 
+bool opt_fence_wait() {
+  static const bool on = read("LARP_OPT_FENCE_WAIT", "title fence wait");
+  return answer(Flag::OptFenceWait, on);
+}
+
 namespace detail {
 void force(Flag flag, std::optional<bool> on) noexcept {
   g_forced[static_cast<usize>(flag)].store(on ? (*on ? u8{2} : u8{1}) : u8{0}, std::memory_order_relaxed);

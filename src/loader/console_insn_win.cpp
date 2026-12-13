@@ -1,14 +1,22 @@
 // console_insn's Windows half: emulate() on the faulting thread's CONTEXT.
 // Port of larp-loader/src/console_insn.rs (emulate, apply, zero, gpr,
 // writable_end, next_page_readable, jump_over).
+#include <intrin.h>
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <tuple>
+#include <cstdlib>
 #include <cstring>
+#include <format>
+#include <optional>
+#include <tuple>
 
+#include "larp/core/log.h"
+#include "larp/core/switch.h"
 #include "larp/loader/console_insn.h"
+#include "larp/loader/threads.h"
 
 namespace larp::console_insn {
 namespace {
@@ -81,6 +89,168 @@ thread_local Answers t_answers;
 std::atomic<u64> g_emulated{0}, g_queries{0}, g_zeroed{0};
 std::atomic<u32> g_logged{0};
 std::atomic<bool> g_replacing{false};
+std::atomic<bool> g_patching{false};
+std::atomic<bool> g_allow_any_code_for_test{false};
+std::atomic<u64> g_sites_patched{0}, g_sites_refused{0}, g_sites_full{0};
+
+constexpr usize kMaxWaitSites = 64;
+constexpr std::array<u8, 3> kMonitorx = {0x0F, 0x01, 0xFA};
+constexpr std::array<u8, 3> kMwaitx = {0x0F, 0x01, 0xFB};
+// monitorx -> nop dword [rax]; mwaitx -> pause; nop (upstream 11b82f72e555).
+constexpr std::array<u8, 3> kMonitorxPatched = {0x0F, 0x1F, 0x00};
+constexpr std::array<u8, 3> kMwaitxPatched = {0xF3, 0x90, 0x90};
+
+struct WaitSites {
+  std::array<std::atomic<u64>, kMaxWaitSites> addrs{};
+  // 0: empty, 1: refused, 2: patched.
+  std::array<std::atomic<u8>, kMaxWaitSites> states{};
+  std::atomic<usize> count{0};
+
+  [[nodiscard]] std::optional<bool> find(u64 at) const noexcept {
+    const usize n = std::min(count.load(std::memory_order_acquire), kMaxWaitSites);
+    for (usize i = 0; i < n; ++i) {
+      const u8 st = states[i].load(std::memory_order_acquire);
+      if (st != 0 && addrs[i].load(std::memory_order_relaxed) == at) {
+        return st == 2;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] bool full() const noexcept { return count.load(std::memory_order_acquire) >= kMaxWaitSites; }
+
+  // Called under g_replacing exclusive guard.
+  void put(u64 at, bool patched) noexcept {
+    const usize i = count.load(std::memory_order_relaxed);
+    if (i >= kMaxWaitSites) return;
+    addrs[i].store(at, std::memory_order_relaxed);
+    states[i].store(patched ? 2 : 1, std::memory_order_release);
+    count.store(i + 1, std::memory_order_release);
+  }
+
+  void clear_for_test() noexcept {
+    count.store(0, std::memory_order_release);
+    for (usize i = 0; i < kMaxWaitSites; ++i) {
+      states[i].store(0, std::memory_order_release);
+      addrs[i].store(0, std::memory_order_relaxed);
+    }
+  }
+};
+
+WaitSites g_wait_sites{};
+
+struct PatchSpan {
+  u64 at = 0;
+  usize width = 0;
+  usize offset = 0;
+};
+
+[[nodiscard]] std::optional<PatchSpan> wait_span(u64 at, usize len) noexcept {
+  const u64 word8 = at & ~u64{7};
+  const usize off8 = static_cast<usize>(at - word8);
+  if (off8 + len <= 8) return PatchSpan{word8, 8, off8};
+  const u64 word16 = at & ~u64{15};
+  const usize off16 = static_cast<usize>(at - word16);
+  if (off16 + len <= 16) return PatchSpan{word16, 16, off16};
+  return std::nullopt;
+}
+
+[[nodiscard]] bool host_has_cmpxchg16b() noexcept {
+  int info[4]{};
+  __cpuid(info, 1);
+  return (info[2] & (1 << 13)) != 0;
+}
+
+[[nodiscard]] bool exchange_wait_bytes(const PatchSpan& sp, const std::array<u8, 3>& expected,
+                                       const std::array<u8, 3>& replacement) noexcept {
+  if (sp.width == 16 && !host_has_cmpxchg16b()) return false;
+  auto* const base = reinterpret_cast<u8*>(sp.at);
+  DWORD was = 0;
+  if (VirtualProtect(base, sp.width, PAGE_EXECUTE_READWRITE, &was) == 0) return false;
+  bool ok = false;
+  if (sp.width == 8) {
+    auto* const cell = reinterpret_cast<volatile LONG64*>(base);
+    LONG64 now = _InterlockedCompareExchange64(cell, 0, 0);
+    for (int turn = 0; turn < 4; ++turn) {
+      u8 buf[8];
+      std::memcpy(buf, &now, 8);
+      if (std::memcmp(buf + sp.offset, replacement.data(), 3) == 0) {
+        ok = true;
+        break;
+      }
+      if (std::memcmp(buf + sp.offset, expected.data(), 3) != 0) break;
+      std::memcpy(buf + sp.offset, replacement.data(), 3);
+      LONG64 next = 0;
+      std::memcpy(&next, buf, 8);
+      const LONG64 found = _InterlockedCompareExchange64(cell, next, now);
+      if (found == now) {
+        ok = true;
+        break;
+      }
+      now = found;
+    }
+  } else {
+    auto* const cell = reinterpret_cast<volatile LONG64*>(base);
+    LONG64 cur[2]{0, 0};
+    (void)_InterlockedCompareExchange128(cell, 0, 0, cur);
+    for (int turn = 0; turn < 4; ++turn) {
+      u8 buf[16];
+      std::memcpy(buf, cur, 16);
+      if (std::memcmp(buf + sp.offset, replacement.data(), 3) == 0) {
+        ok = true;
+        break;
+      }
+      if (std::memcmp(buf + sp.offset, expected.data(), 3) != 0) break;
+      std::memcpy(buf + sp.offset, replacement.data(), 3);
+      LONG64 next[2]{0, 0};
+      std::memcpy(next, buf, 16);
+      if (_InterlockedCompareExchange128(cell, next[1], next[0], cur) != 0) {
+        ok = true;
+        break;
+      }
+    }
+  }
+  VirtualProtect(base, sp.width, was, &was);
+  FlushInstructionCache(GetCurrentProcess(), base, sp.width);
+  return ok;
+}
+
+void patch_wait(u64 at, OpKind k) noexcept {
+  if (!g_patching.load(std::memory_order_relaxed) || g_wait_sites.find(at).has_value()) return;
+  if (g_wait_sites.full()) {
+    if (g_sites_full.fetch_add(1, std::memory_order_relaxed) == 0) {
+      log_text(Level::Warn, "larp_loader::console_insn",
+               std::format("console instructions: all {} wait sites are taken; waits at other sites are emulated",
+                           kMaxWaitSites));
+    }
+    return;
+  }
+  const auto& expected = k == OpKind::Monitorx ? kMonitorx : kMwaitx;
+  const auto& replacement = k == OpKind::Monitorx ? kMonitorxPatched : kMwaitxPatched;
+  if (g_replacing.exchange(true, std::memory_order_acquire)) return;
+  if (!g_wait_sites.find(at).has_value() && !g_wait_sites.full()) {
+    const std::optional<PatchSpan> sp = wait_span(at, 3);
+    if (!sp) {
+      g_wait_sites.put(at, false);
+      g_sites_refused.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      const std::optional<bool> in_code =
+          g_allow_any_code_for_test.load(std::memory_order_relaxed)
+              ? std::optional<bool>(true)
+              : threads::in_title_code(static_cast<uptr>(at), 3);
+      if (in_code.has_value()) {
+        if (*in_code && exchange_wait_bytes(*sp, expected, replacement)) {
+          g_wait_sites.put(at, true);
+          g_sites_patched.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          g_wait_sites.put(at, false);
+          g_sites_refused.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+  }
+  g_replacing.store(false, std::memory_order_release);
+}
 
 bool query(u64 at, MEMORY_BASIC_INFORMATION& info) noexcept {
   g_queries.fetch_add(1, std::memory_order_relaxed);
@@ -234,8 +404,13 @@ bool apply(CONTEXT& c, const Op& op, u64 next) noexcept {
       *r = GetCurrentProcessorNumber();
       break;
     }
-    case OpKind::Monitorx: break;
-    case OpKind::Mwaitx: YieldProcessor(); break;
+    case OpKind::Monitorx:
+      patch_wait(c.Rip, OpKind::Monitorx);
+      break;
+    case OpKind::Mwaitx:
+      patch_wait(c.Rip, OpKind::Mwaitx);
+      YieldProcessor();
+      break;
     case OpKind::Clwb: {
       const usize len = next > c.Rip ? static_cast<usize>(next - c.Rip) : 0;
       const bool replaced = jump_over(c.Rip, len);
@@ -276,6 +451,41 @@ bool apply(CONTEXT& c, const Op& op, u64 next) noexcept {
 
 }  // namespace
 
+void configure() noexcept {
+  int leaf0[4]{};
+  __cpuid(leaf0, static_cast<int>(0x8000'0000u));
+  bool has_monitorx = false;
+  if (static_cast<u32>(leaf0[0]) >= 0x8000'0001u) {
+    int leaf1[4]{};
+    __cpuid(leaf1, static_cast<int>(0x8000'0001u));
+    has_monitorx = (static_cast<u32>(leaf1[2]) & (1u << 29)) != 0;
+  }
+  if (has_monitorx) return;
+  char raw[32]{};
+  const DWORD n = GetEnvironmentVariableA("LARP_PATCH_WAITS", raw, sizeof raw);
+  bool on = true;
+  if (n > 0 && n < sizeof raw) {
+    const std::string_view v = switches::detail::trimmed(std::string_view(raw, n));
+    static constexpr std::string_view kOff[] = {"0", "off", "false", "no"};
+    const auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    for (const std::string_view w : kOff) {
+      if (v.size() == w.size()) {
+        bool same = true;
+        for (usize i = 0; same && i < w.size(); ++i) same = lower(v[i]) == w[i];
+        if (same) {
+          on = false;
+          break;
+        }
+      }
+    }
+  }
+  g_patching.store(on, std::memory_order_relaxed);
+  log_text(Level::Info, "larp_loader::console_insn",
+           on ? "console instructions: monitorx/mwaitx patched in place where they fault "
+                "(LARP_PATCH_WAITS=0 emulates them each time)"
+              : "console instructions: monitorx/mwaitx emulated each time (LARP_PATCH_WAITS=0)");
+}
+
 int emulate(CONTEXT* ctx) noexcept {
   CONTEXT& c = *ctx;
   const u64 rip = c.Rip;
@@ -287,7 +497,19 @@ int emulate(CONTEXT* ctx) noexcept {
     std::memcpy(bytes, reinterpret_cast<const void*>(rip), kWindow);
     d = classify(std::span<const u8>(bytes, kWindow), rip);
   }
-  if (!d.has_op) return 0;
+  if (!d.has_op) {
+    if (g_patching.load(std::memory_order_relaxed)) {
+      const bool already_patched =
+          (room >= 3 && std::memcmp(bytes, kMonitorxPatched.data(), 3) == 0) ||
+          (room >= 3 && std::memcmp(bytes, kMwaitxPatched.data(), 3) == 0);
+      if (already_patched || g_replacing.load(std::memory_order_acquire) ||
+          g_wait_sites.find(rip) == std::optional<bool>(true)) {
+        g_emulated.fetch_add(1, std::memory_order_relaxed);
+        return -1;
+      }
+    }
+    return 0;
+  }
   if (!apply(c, d.op, d.next)) return 0;
   const auto [name, bit] = kind(d.op.kind);
   (void)name;  // logged once per kind by the caller's log layer (bit in logged_kinds())
@@ -295,6 +517,20 @@ int emulate(CONTEXT* ctx) noexcept {
   g_emulated.fetch_add(1, std::memory_order_relaxed);
   return -1;  // EXCEPTION_CONTINUE_EXECUTION
 }
+
+u64 wait_sites_patched() noexcept { return g_sites_patched.load(std::memory_order_relaxed); }
+u64 wait_sites_refused() noexcept { return g_sites_refused.load(std::memory_order_relaxed); }
+
+namespace detail {
+void set_patch_waits_for_test(bool on, bool allow_any_code) noexcept {
+  g_patching.store(on, std::memory_order_relaxed);
+  g_allow_any_code_for_test.store(allow_any_code, std::memory_order_relaxed);
+  g_wait_sites.clear_for_test();
+  g_sites_patched.store(0, std::memory_order_relaxed);
+  g_sites_refused.store(0, std::memory_order_relaxed);
+  g_sites_full.store(0, std::memory_order_relaxed);
+}
+}  // namespace detail
 
 Stats stats() noexcept {
   return Stats{g_emulated.load(std::memory_order_relaxed), g_queries.load(std::memory_order_relaxed),

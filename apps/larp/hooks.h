@@ -24,6 +24,7 @@ namespace larp::app::title_hooks {
 
 // ---- hooks.cpp
 void constant_uploads(std::string_view blake3_hex, uptr base);
+void fence_wait(std::string_view blake3_hex, uptr base);
 // The audio mix's early return gives the stream lock back, and the title's
 // mode without an audio output is said.
 void audio_mix_unlock(std::string_view blake3_hex, uptr base);

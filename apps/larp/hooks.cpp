@@ -31,6 +31,7 @@
 #include <mutex>
 
 #include "larp/core/hash.h"
+#include "larp/gpu/perf_flags.h"
 #include "larp/hle/modules/lifecycle.h"
 #include "larp/hle/modules/dstorage.h"
 #include "larp/hle/modules/xmem.h"
@@ -55,6 +56,104 @@ using title::say;
 using title::why;
 
 const game::hooks::Hooks* table(std::string_view blake3_hex) noexcept { return game::hooks::hooks(blake3_hex); }
+
+// ------------------------------------------------------------ fence wait
+
+std::atomic<uptr> g_fence_wait_orig{0};
+std::atomic<uptr> g_fence_default_compare{0};
+std::atomic<u64> g_fence_fallbacks{0};
+std::atomic<u64> g_fence_fast_hits{0};
+std::atomic<u64> g_fence_spin_hits{0};
+std::atomic<u64> g_fence_wake_hits{0};
+std::atomic<u64> g_fence_timeout_hits{0};
+std::atomic<u64> g_fence_timeouts{0};
+
+struct FenceDesc {
+  usize context;
+  usize compare;
+};
+
+// Safety-net WaitOnAddress timeout in fence_wait_detour: fence::set() wakes
+// waiters immediately via WakeByAddressAll, so 25 ms only bounds recovery
+// from an unexpected missed wake without 1 ms timer wakeups per frame.
+constexpr DWORD kFenceWaitTimeoutMs = 25;
+
+constexpr bool fence_reached(u64 observed, u64 expected) noexcept {
+  return ((observed - expected) & 0x0080'0000'0000'0000ull) == 0;
+}
+
+static_assert(std::atomic_ref<u64>::is_always_lock_free && std::atomic_ref<u64>::required_alignment <= 8);
+
+void fence_wait_detour(const void* obj, u64 expected, const FenceDesc* desc, u8 mode) {
+  const auto fallback = [&] {
+    g_fence_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    fn<void (*)(const void*, u64, const FenceDesc*, u8)>(g_fence_wait_orig.load(std::memory_order_acquire))(
+        obj, expected, desc, mode);
+  };
+  if (obj == nullptr || desc == nullptr) {
+    fallback();
+    return;
+  }
+  if (desc->context != 0 || desc->compare != g_fence_default_compare.load(std::memory_order_relaxed)) {
+    fallback();
+    return;
+  }
+  const uptr vtable = *static_cast<const uptr*>(obj);
+  const auto get_address = fn<u64 (*)(const void*)>(*reinterpret_cast<const uptr*>(vtable + 0x60));
+  const u64 addr = get_address(obj);
+  if (addr == 0 || (addr & 7) != 0) {
+    fallback();
+    return;
+  }
+  u64* const cell = reinterpret_cast<u64*>(static_cast<uptr>(addr));
+  const auto load_value = [&]() noexcept -> u64 { return std::atomic_ref<u64>(*cell).load(std::memory_order_acquire); };
+  u64 observed = load_value();
+  if (observed == ~u64{0}) {
+    fallback();
+    return;
+  }
+  if (fence_reached(observed, expected)) {
+    g_fence_fast_hits.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  for (int i = 0; i < 64; ++i) {
+    YieldProcessor();
+    observed = load_value();
+    if (observed == ~u64{0}) {
+      fallback();
+      return;
+    }
+    if (fence_reached(observed, expected)) {
+      g_fence_spin_hits.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+  for (;;) {
+    const bool woken = ::WaitOnAddress(reinterpret_cast<volatile void*>(cell), &observed, sizeof(observed),
+                                       kFenceWaitTimeoutMs) != FALSE;
+    observed = load_value();
+    if (observed == ~u64{0}) {
+      fallback();
+      return;
+    }
+    if (fence_reached(observed, expected)) {
+      std::atomic<u64>& hit = woken ? g_fence_wake_hits : g_fence_timeout_hits;
+      const u64 hits = hit.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (hits == 1 || (hits >= 64 && std::has_single_bit(hits)) || (hits % 4096) == 0) {
+        say(Level::Info,
+            "hook: title fence wait counters fast_hits={} spin_hits={} wake_hits={} timeout_hits={} timeouts={} "
+            "fallbacks={}",
+            g_fence_fast_hits.load(std::memory_order_relaxed), g_fence_spin_hits.load(std::memory_order_relaxed),
+            g_fence_wake_hits.load(std::memory_order_relaxed), g_fence_timeout_hits.load(std::memory_order_relaxed),
+            g_fence_timeouts.load(std::memory_order_relaxed), g_fence_fallbacks.load(std::memory_order_relaxed));
+      }
+      return;
+    }
+    if (!woken) {
+      g_fence_timeouts.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+}
 
 // ------------------------------------------------------------ capacities
 
@@ -1044,6 +1143,25 @@ void constant_uploads(std::string_view blake3_hex, uptr base) {
   say(Level::Debug,
       "hook: {} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)", placed,
       h->constant_alignments.size());
+}
+
+// Installs the native WaitOnAddress fence wait on the supported retail build
+// unless disabled via LARP_OPT_FENCE_WAIT=0 (#4477).
+void fence_wait(std::string_view blake3_hex, uptr base) {
+  if (!gpu::perf_flags::opt_fence_wait()) return;
+  const game::hooks::Hooks* const h = table(blake3_hex);
+  if (h == nullptr || !h->fence_wait) {
+    say(Level::Debug, "hook: fence wait is unavailable for this build");
+    return;
+  }
+  const game::hooks::FenceWait& fw = *h->fence_wait;
+  g_fence_default_compare.store(base + fw.default_compare, std::memory_order_relaxed);
+  const Function& f = fw.wait;
+  if (const auto d = detour_at(base, f, address_of(&fence_wait_detour), g_fence_wait_orig); d) {
+    say(Level::Info, "hook: installed title fence wait");
+  } else {
+    say(Level::Warn, "hook: could not install title fence wait: {}", why(d.error()));
+  }
 }
 
 // Points the early return of the title's audio mix, taken when it has no
