@@ -155,6 +155,27 @@ struct HashAtom {
   usize operator()(const Atom& a) const noexcept;
 };
 using BoolMap = std::unordered_map<u32, Bool>;
+// Results of Bools::safe_restrict's recursion, by (function, care set), for
+// one call: a new call bumps the epoch instead of clearing or reallocating.
+class PairMemo {
+ public:
+  void reset() noexcept;
+  [[nodiscard]] std::optional<Bool> find(u32 f, u32 c) const noexcept;
+  void insert(u32 f, u32 c, Bool result);
+
+ private:
+  struct Slot {
+    u32 f, c;
+    Bool result;
+    u32 epoch = 0;
+  };
+  static_assert(sizeof(Slot) == 16);
+  [[nodiscard]] usize index(u32 f, u32 c) const noexcept;
+  std::vector<Slot> slots_;
+  usize used_ = 0;
+  u32 epoch_ = 1;
+};
+extern thread_local std::optional<bool> safe_restrict;
 }  // namespace detail
 
 // What Bools::meet found out about one Bools, for its later calls: the
@@ -210,6 +231,20 @@ class Bools {
   [[nodiscard]] std::optional<Bool> var(const Atom& atom);
   // `b` with the variable `var` (a var()) replaced by the function `f`.
   [[nodiscard]] Bool compose(Bool b, Bool var, Bool f);
+  // The variable of `atom` as a boolean, made if it is new; `born` is the
+  // reverse-postorder index of the block that defines it.
+  Bool atom(const Atom& atom, usize born);
+  // `b` with each atom that `known` decides replaced by its value.
+  [[nodiscard]] Bool given(Bool b, Bool known);
+  // given, then the Restrict of Coudert and Madre (ICCAD 1990) of the result
+  // to the rest of `known` (atoms of `known` above the result's top variable
+  // existentially projected), kept only where it has fewer nodes (Hong et al.,
+  // DAC 1997: Restrict alone can grow a diagram). The same as `b` wherever
+  // `known` holds; never more nodes than given's; the search is bounded below
+  // the table's limit, so it never sets overflowed().
+  [[nodiscard]] Bool safe_restrict(Bool b, Bool known);
+  // The nodes other than the constants under `b`, counted up to `cap` + 1.
+  [[nodiscard]] usize dag_size(Bool b, usize cap);
   // `b` with every atom born at a reverse-postorder index for which `gone`
   // holds existentially quantified: what still holds for some value of those atoms.
   template <class F>
@@ -231,8 +266,17 @@ class Bools {
   // `other` this made before. Every atom of `other` has a variable here.
   Bool import_node(const Bools& other, Bool x, detail::BoolMap& memo);
   [[nodiscard]] std::vector<u32> vars(Bool b) const;
-  Bool atom(const Atom& atom, usize born);
   Bool mk(u32 v, Bool lo, Bool hi);
+  // mk and ite that give up (none) where they would make the table hold
+  // `limit` nodes or more; they leave overflow_ and memo_ as a failed call found them.
+  std::optional<Bool> mk_bounded(u32 v, Bool lo, Bool hi, usize limit);
+  std::optional<Bool> ite_bounded(Bool f, Bool g, Bool h, usize limit);
+  u32 next_seen_epoch();
+  void prepare_known(Bool known);
+  std::optional<Bool> restrict_forced(Bool b, usize limit);
+  std::optional<Bool> restrict_care(Bool f, Bool c, usize limit);
+  // safe_restrict where safe_restrict_enabled() holds, else given.
+  Bool given_or_restricted(Bool b, Bool known);
   // Cofactors of `b` for `v`, which is b's top variable or above it.
   [[nodiscard]] std::pair<Bool, Bool> split(Bool b, u32 v) const;
   Bool ite(Bool f, Bool g, Bool h);
@@ -252,8 +296,6 @@ class Bools {
     return r;
   }
   Bool restrict(Bool b, u32 v, bool value, detail::BoolMap& memo);
-  // `b` with each atom that `known` decides replaced by its value.
-  Bool given(Bool b, Bool known);
 
   static constexpr u32 kTerminal = 0xFFFF'FFFF;
 
@@ -267,6 +309,20 @@ class Bools {
   std::vector<usize> born_;  // reverse-postorder index of the block that defines each atom
   std::unordered_map<Atom, u32, detail::HashAtom> ids_;
   bool overflow_ = false;
+  // safe_restrict's scratch, kept between calls so that a call allocates
+  // nothing once they have grown: the recursion's memo, the forced variables
+  // and residual care set of the last `known`, and dag_size's visit marks
+  // (by node, `seen_epoch_` where seen) and stack.
+  detail::PairMemo restrict_memo_;
+  std::optional<Bool> last_known_;
+  Bool last_care_rem_ = kTrue;
+  bool has_forced_ = false;
+  std::vector<u8> forced_;
+  std::vector<u8> branch_seen_;
+  std::vector<i32> diff_;
+  std::vector<u32> seen_;
+  u32 seen_epoch_ = 0;
+  std::vector<Bool> stack_;
 };
 
 // The lane booleans of a Bools in the opposite variable order, the latest
@@ -401,6 +457,24 @@ auto without_live_quads(F&& f) {
   return f();
 }
 
+// Whether structurisation simplifies lane conditions with Bools::safe_restrict
+// (`LARP_SAFE_BDD_RESTRICT=1` or an enclosing with_safe_restrict). Off by
+// default so `refdiff structure` holds the baseline form against the Rust.
+[[nodiscard]] bool safe_restrict_enabled();
+
+// `f` with the lane conditions of the structurisation (guards, branch
+// conditions, phi masks, left-out branches, s_bcnt1's lane) simplified by
+// Bools::safe_restrict (`on`) or Bools::given (`!on`).
+template <class F>
+auto with_safe_restrict(bool on, F&& f) {
+  struct Restore {
+    std::optional<bool> before;
+    ~Restore() { detail::safe_restrict = before; }
+  } restore{detail::safe_restrict};
+  detail::safe_restrict = on;
+  return f();
+}
+
 // The error for a program whose blocks' predecessors or phi arguments do not
 // match its exits (never one ir::build or rebuilt made; the Rust panics on
 // some of them).
@@ -419,6 +493,6 @@ inline constexpr std::string_view kMalformedProgram = "block predecessors do not
 // waves, which exchange that decision and can then meet (a group barrier)
 // inside the branch.
 [[nodiscard]] std::expected<Structured, ShaderError> structure_wide(const ir::Program& program,
-                                                                     const std::set<usize>& wide);
+                                                                    const std::set<usize>& wide);
 
 }  // namespace larp::shader::structure

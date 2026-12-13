@@ -45,7 +45,7 @@ struct Source {
 
 // Global translator switches. LARP_NO_LIVE_QUADS is keyed separately by
 // rules_for, so selecting a pixel program leaves unrelated entries usable.
-inline constexpr std::array<std::string_view, 12> kSwitches = {
+inline constexpr std::array<std::string_view, 13> kSwitches = {
     "LARP_TABLE_BOUNDS",
     "LARP_DXIL_LAYOUT",
     "LARP_WIDE_SMEM",
@@ -56,6 +56,7 @@ inline constexpr std::array<std::string_view, 12> kSwitches = {
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_ROOT_CBV",
+    "LARP_SAFE_BDD_RESTRICT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 };
@@ -151,7 +152,7 @@ void set_host_native_f16(bool supported) noexcept;
 namespace detail {
 extern thread_local bool lane_pairs;
 extern thread_local std::optional<u32> table_cbv_limit;
-}
+}  // namespace detail
 // LARP_ROOT_CBV=1 enables up to four table views per stage. A pipeline
 // that exceeds the root budget can request a smaller, uncached variant.
 [[nodiscard]] u32 table_cbv_limit();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <string_view>
 
 namespace larp::shader::structure {
@@ -17,11 +18,54 @@ namespace gf = gfx10::fields;
 
 namespace detail {
 thread_local bool live_quads = true;
+thread_local std::optional<bool> safe_restrict;
+
+void PairMemo::reset() noexcept {
+  used_ = 0;
+  if (++epoch_ == 0) {
+    for (Slot& s : slots_) s.epoch = 0;
+    epoch_ = 1;
+  }
+}
+
+usize PairMemo::index(u32 f, u32 c) const noexcept {
+  u64 h = 0;
+  for (const u64 n : {u64{f}, u64{c}}) h = (((h << 5) | (h >> 59)) ^ n) * 0x517c'c1b7'2722'0a95ull;
+  const usize mask = slots_.size() - 1;
+  usize i = static_cast<usize>(h ^ (h >> 32)) & mask;
+  for (;;) {
+    const Slot& s = slots_[i];
+    if (s.epoch != epoch_ || (s.f == f && s.c == c)) return i;
+    i = (i + 1) & mask;
+  }
+}
+
+std::optional<Bool> PairMemo::find(u32 f, u32 c) const noexcept {
+  if (slots_.empty()) return std::nullopt;
+  const Slot& s = slots_[index(f, c)];
+  if (s.epoch != epoch_) return std::nullopt;
+  return s.result;
+}
+
+void PairMemo::insert(u32 f, u32 c, Bool result) {
+  if (slots_.empty() || used_ * 3 >= slots_.size() * 2) {
+    std::vector<Slot> old(slots_.empty() ? 64 : slots_.size() * 2);
+    slots_.swap(old);
+    used_ = 0;
+    for (const Slot& s : old) {
+      if (s.epoch != epoch_) continue;
+      slots_[index(s.f, s.c)] = s;
+      ++used_;
+    }
+  }
+  Slot& dest = slots_[index(f, c)];
+  if (dest.epoch != epoch_) ++used_;
+  dest = {f, c, result, epoch_};
+}
 
 usize BoolTable::index(u32 a, u32 b, u32 c) const noexcept {
   u64 h = 0;
-  for (const u64 n : {u64{a}, u64{b}, u64{c}})
-    h = (((h << 5) | (h >> 59)) ^ n) * 0x517c'c1b7'2722'0a95ull;
+  for (const u64 n : {u64{a}, u64{b}, u64{c}}) h = (((h << 5) | (h >> 59)) ^ n) * 0x517c'c1b7'2722'0a95ull;
   const usize mask = slots_.size() - 1;
   usize i = static_cast<usize>(h ^ (h >> 32)) & mask;
   for (;;) {
@@ -76,6 +120,20 @@ usize HashAtom::operator()(const Atom& a) const noexcept {
 }
 }  // namespace detail
 
+bool safe_restrict_enabled() {
+  static const bool env_on = [] {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    const char* v = std::getenv("LARP_SAFE_BDD_RESTRICT");
+    if (!v) return false;
+    std::string_view s(v);
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+      s.remove_suffix(1);
+    return s == "1";
+  }();
+  return detail::safe_restrict.value_or(env_on);
+}
+
 namespace {
 constexpr usize kMaxNodes = usize{1} << 21;
 // Case splits Bools::meet makes before it gives up.
@@ -115,8 +173,7 @@ class MaskOrder {
 
   static u64 hash(const Key& k) noexcept {
     u64 h = 0;
-    for (const u64 n : {u64{k.first.id}, u64{k.second.id}})
-      h = (((h << 5) | (h >> 59)) ^ n) * 0x517c'c1b7'2722'0a95ull;
+    for (const u64 n : {u64{k.first.id}, u64{k.second.id}}) h = (((h << 5) | (h >> 59)) ^ n) * 0x517c'c1b7'2722'0a95ull;
     // (the release's `Fx::finish`: the high bits, which the multiplications mix best, come down)
     return std::rotl(h, 26);
   }
@@ -182,8 +239,10 @@ std::vector<Value> Atom::values() const {
     case Opaque:
       if (high != value) return {value, high};
       return {value};
-    case Constant: return {};
-    default: return {value};
+    case Constant:
+      return {};
+    default:
+      return {value};
   }
 }
 
@@ -287,7 +346,9 @@ void Bools::remake_unique(usize slots) {
   }
 }
 
-Bool Bools::mk(u32 v, Bool lo, Bool hi) {
+Bool Bools::mk(u32 v, Bool lo, Bool hi) { return mk_bounded(v, lo, hi, kMaxNodes).value_or(kFalse); }
+
+std::optional<Bool> Bools::mk_bounded(u32 v, Bool lo, Bool hi, usize limit) {
   if (lo == hi) return lo;
   const u64 h = unique_hash(v, lo.id, hi.id);
   const u32 tag = unique_slot(h, 0);
@@ -303,8 +364,9 @@ Bool Bools::mk(u32 v, Bool lo, Bool hi) {
   if (nodes_.size() >= kMaxNodes) {
     // The caller fails once it sees `overflow`.
     overflow_ = true;
-    return kFalse;
+    return std::nullopt;
   }
+  if (nodes_.size() >= limit) return std::nullopt;
   const Bool b{static_cast<u32>(nodes_.size())};
   nodes_.emplace_back(v, lo, hi);
   if (2 * (nodes_.size() - 2) > unique_.size()) {
@@ -335,6 +397,28 @@ Bool Bools::ite(Bool f, Bool g, Bool h) {
   const Bool hi = ite(f1, g1, h1);
   const Bool r = mk(v, lo, hi);
   memo_.insert(f.id, g.id, h.id, r);
+  return r;
+}
+
+std::optional<Bool> Bools::ite_bounded(Bool f, Bool g, Bool h, usize limit) {
+  if (f == g) g = kTrue;
+  if (f == h) h = kFalse;
+  if (f == kTrue || g == h) return g;
+  if (f == kFalse) return h;
+  if (g == kTrue && h == kFalse) return f;
+  if (const auto hit = memo_.find(f.id, g.id, h.id)) return *hit;
+  const auto top = [&](Bool b) { return std::get<0>(nodes_[b.id]); };
+  const u32 v = std::min({top(f), top(g), top(h)});
+  const auto [f0, f1] = split(f, v);
+  const auto [g0, g1] = split(g, v);
+  const auto [h0, h1] = split(h, v);
+  const auto lo = ite_bounded(f0, g0, h0, limit);
+  if (!lo) return std::nullopt;
+  const auto hi = ite_bounded(f1, g1, h1, limit);
+  if (!hi) return std::nullopt;
+  const auto r = mk_bounded(v, *lo, *hi, limit);
+  if (!r) return std::nullopt;
+  memo_.insert(f.id, g.id, h.id, *r);
   return r;
 }
 
@@ -475,6 +559,197 @@ Bool Bools::given(Bool b, Bool known) {
   return b;
 }
 
+u32 Bools::next_seen_epoch() {
+  if (seen_.size() < nodes_.size()) seen_.resize(nodes_.size(), 0);
+  if (++seen_epoch_ == 0) {
+    std::ranges::fill(seen_, u32{0});
+    seen_epoch_ = 1;
+  }
+  return seen_epoch_;
+}
+
+usize Bools::dag_size(Bool b, usize cap) {
+  if (b.id <= kTrue.id) return 0;
+  const auto [v, lo, hi] = nodes_[b.id];
+  if (v == kTerminal) return 0;
+  if (lo.id <= kTrue.id && hi.id <= kTrue.id) return 1;
+  if (cap == 0) return 1;
+  const u32 mark = next_seen_epoch();
+  stack_.clear();
+  stack_.push_back(b);
+  seen_[b.id] = mark;
+  usize count = 1;
+  while (!stack_.empty()) {
+    const Bool u = stack_.back();
+    stack_.pop_back();
+    const auto [uv, l, h] = nodes_[u.id];
+    (void)uv;
+    for (const Bool child : {l, h}) {
+      if (child.id <= kTrue.id || seen_[child.id] == mark) continue;
+      seen_[child.id] = mark;
+      ++count;
+      if (count > cap) return count;
+      stack_.push_back(child);
+    }
+  }
+  return count;
+}
+
+void Bools::prepare_known(Bool known) {
+  if (last_known_ == known) return;
+  const usize n = atoms_.size();
+  forced_.assign(n, 0);
+  has_forced_ = false;
+  if (n > 0) {
+    branch_seen_.assign(n, 0);
+    diff_.assign(n + 1, 0);
+    const u32 root_v = std::get<0>(nodes_[known.id]);
+    if (root_v > 0 && root_v <= n) {
+      diff_[0] += 1;
+      diff_[root_v] -= 1;
+    }
+    const u32 mark = next_seen_epoch();
+    stack_.clear();
+    stack_.push_back(known);
+    seen_[known.id] = mark;
+    while (!stack_.empty()) {
+      const Bool u = stack_.back();
+      stack_.pop_back();
+      const auto [v, lo, hi] = nodes_[u.id];
+      if (v == kTerminal) continue;
+      const usize vu = v;
+      for (const auto& [child, bit] : {std::pair{lo, u8{1}}, std::pair{hi, u8{2}}}) {
+        if (child == kFalse) continue;
+        branch_seen_[vu] |= bit;
+        usize cv = n;
+        if (child != kTrue) {
+          if (seen_[child.id] != mark) {
+            seen_[child.id] = mark;
+            stack_.push_back(child);
+          }
+          cv = std::get<0>(nodes_[child.id]);
+        }
+        if (vu + 1 < cv) {
+          diff_[vu + 1] += 1;
+          diff_[cv] -= 1;
+        }
+      }
+    }
+    i32 skipped = 0;
+    for (usize v = 0; v < n; ++v) {
+      skipped += diff_[v];
+      if (skipped == 0 && (branch_seen_[v] == 1 || branch_seen_[v] == 2)) {
+        forced_[v] = branch_seen_[v];
+        has_forced_ = true;
+      }
+    }
+  }
+  if (has_forced_) {
+    restrict_memo_.reset();
+    last_care_rem_ = restrict_forced(known, kMaxNodes - 1).value_or(known);
+  } else {
+    last_care_rem_ = known;
+  }
+  last_known_ = known;
+}
+
+std::optional<Bool> Bools::restrict_forced(Bool b, usize limit) {
+  const auto [bv, lo, hi] = nodes_[b.id];
+  if (bv == kTerminal) return b;
+  if (const auto hit = restrict_memo_.find(b.id, 0)) return *hit;
+  const u8 f = bv < forced_.size() ? forced_[bv] : u8{0};
+  std::optional<Bool> r;
+  if (f == 1) {
+    r = restrict_forced(lo, limit);
+  } else if (f == 2) {
+    r = restrict_forced(hi, limit);
+  } else {
+    const auto l = restrict_forced(lo, limit);
+    if (!l) return std::nullopt;
+    const auto h = restrict_forced(hi, limit);
+    if (!h) return std::nullopt;
+    r = mk_bounded(bv, *l, *h, limit);
+  }
+  if (r) restrict_memo_.insert(b.id, 0, *r);
+  return r;
+}
+
+std::optional<Bool> Bools::restrict_care(Bool f, Bool c, usize limit) {
+  if (f.id <= kTrue.id || c == kTrue) return f;
+  if (c == kFalse) return std::nullopt;
+  if (f == c) return kTrue;
+  if (const auto hit = restrict_memo_.find(f.id, c.id)) return *hit;
+  const auto [vf, f0, f1] = nodes_[f.id];
+  const auto [vc, c0, c1] = nodes_[c.id];
+  std::optional<Bool> r;
+  if (vc < vf) {
+    const auto proj = ite_bounded(c0, kTrue, c1, limit);
+    if (!proj) return std::nullopt;
+    r = restrict_care(f, *proj, limit);
+  } else if (vf < vc) {
+    const auto lo = restrict_care(f0, c, limit);
+    if (!lo) return std::nullopt;
+    const auto hi = restrict_care(f1, c, limit);
+    if (!hi) return std::nullopt;
+    r = mk_bounded(vf, *lo, *hi, limit);
+  } else if (c0 == kFalse) {
+    r = restrict_care(f1, c1, limit);
+  } else if (c1 == kFalse) {
+    r = restrict_care(f0, c0, limit);
+  } else {
+    const auto lo = restrict_care(f0, c0, limit);
+    if (!lo) return std::nullopt;
+    const auto hi = restrict_care(f1, c1, limit);
+    if (!hi) return std::nullopt;
+    r = mk_bounded(vf, *lo, *hi, limit);
+  }
+  if (r) restrict_memo_.insert(f.id, c.id, *r);
+  return r;
+}
+
+Bool Bools::safe_restrict(Bool b, Bool known) {
+  if (b.id <= kTrue.id || known == kTrue || overflow_) return b;
+  if (known == kFalse) {
+    Bool cur = b;
+    for (;;) {
+      const auto [v, lo, hi] = nodes_[cur.id];
+      (void)lo;
+      if (v == kTerminal) return cur;
+      cur = hi;
+    }
+  }
+  if (b == known) return kTrue;
+  if (nodes_.size() >= kMaxNodes - 1) return b;
+  prepare_known(known);
+  Bool base = b;
+  if (has_forced_) {
+    restrict_memo_.reset();
+    const auto sub = restrict_forced(b, kMaxNodes - 1);
+    if (!sub) return b;
+    base = *sub;
+  }
+  if (base.id <= kTrue.id || overflow_) return base;
+  const auto [bv, blo, bhi] = nodes_[base.id];
+  (void)bv;
+  if (blo.id <= kTrue.id && bhi.id <= kTrue.id) return base;
+  const Bool c = last_care_rem_;
+  if (c.id <= kTrue.id) return base;
+  if (base == c) return kTrue;
+  const usize base_size = dag_size(base, 512);
+  const usize room = std::max<usize>(256, base_size * 4);
+  const usize limit = std::min(kMaxNodes - 1, nodes_.size() + room);
+  if (nodes_.size() >= limit) return base;
+  restrict_memo_.reset();
+  const auto r = restrict_care(base, c, limit);
+  if (!r || *r == base) return base;
+  if (r->id <= kTrue.id || dag_size(*r, base_size - 1) < base_size) return *r;
+  return base;
+}
+
+Bool Bools::given_or_restricted(Bool b, Bool known) {
+  return safe_restrict_enabled() ? safe_restrict(b, known) : given(b, known);
+}
+
 std::optional<Bool> Reordered::import(const Bools& of, Bool x) {
   const Bool r = b_.import_node(of, x, from_);
   if (b_.overflowed()) return std::nullopt;
@@ -597,7 +872,8 @@ struct Lanes {
         for (const auto& [reg, v] : block.insts[i].writes) defs[v.id] = {bi, i};
     }
     for (usize bi = 0; bi < n; ++bi) {
-      if (blocks[bi].preds.size() != incoming[bi].size()) return std::unexpected(ShaderError::isa(0, kMalformedProgram));
+      if (blocks[bi].preds.size() != incoming[bi].size())
+        return std::unexpected(ShaderError::isa(0, kMalformedProgram));
       for (const auto& phi : blocks[bi].phis)
         if (phi.args.size() != incoming[bi].size()) return std::unexpected(ShaderError::isa(0, kMalformedProgram));
     }
@@ -807,42 +1083,83 @@ struct Lanes {
         const Bool e = edge(cond[q], q, taken);
         const Bool m = mask(pj.args[n]).first;
         if (!sites.empty()) brought.push_back(b.and_(m, e));
-        in.push_back(b.given(m, e));
+        in.push_back(b.given_or_restricted(m, e));
       }
       if (!sites.empty()) joined.push_back({pj.id, pj.block, std::move(brought)});
       phi_masks[pj.id] = std::move(in);
     }
+    const bool restrict_on = safe_restrict_enabled();
     const auto& blocks = p.blocks;
     Execs guards;
     guards.reserve(blocks.size());
+    detail::PairMemo guard_cache;
+    constexpr Bool kNoGuard{0xFFFF'FFFEu};
     for (usize n = 0; n < blocks.size(); ++n) {
       const auto& block = blocks[n];
+      const Bool cn = cond[n];
       std::vector<std::optional<Bool>> row;
       row.reserve(block.insts.size());
       for (usize i = 0; i < block.insts.size(); ++i) {
         const auto& fields = block.insts[i].fields;
         const std::optional<Bool> e = execs[n][i];
         if (!e || std::holds_alternative<gf::Sop>(fields) || std::holds_alternative<gf::Sopp>(fields) ||
-            std::holds_alternative<gf::Smem>(fields))
+            std::holds_alternative<gf::Smem>(fields)) {
           row.emplace_back();
-        else if (b.implies(cond[n], *e))
-          row.emplace_back();
-        else
-          row.emplace_back(b.given(*e, cond[n]));
+        } else if (!restrict_on) {
+          if (b.implies(cn, *e))
+            row.emplace_back();
+          else
+            row.emplace_back(b.given(*e, cn));
+        } else if (const auto cached = guard_cache.find(e->id, cn.id)) {
+          if (*cached == kNoGuard)
+            row.emplace_back();
+          else
+            row.emplace_back(*cached);
+        } else {
+          Bool g = kNoGuard;
+          if (!b.implies(cn, *e)) {
+            const Bool r = b.safe_restrict(*e, cn);
+            if (r != kTrue) g = r;
+          }
+          guard_cache.insert(e->id, cn.id, g);
+          if (g == kNoGuard)
+            row.emplace_back();
+          else
+            row.emplace_back(g);
+        }
       }
       guards.push_back(std::move(row));
     }
     std::vector<LaneExit> exits;
     exits.reserve(blocks.size());
+    detail::PairMemo when_cache;
     for (usize n = 0; n < blocks.size(); ++n) {
       const Exit& x = blocks[n].exit;
       switch (x.kind) {
-        case Exit::Jump: exits.push_back({LaneExit::Jump, {}, x.taken, 0}); break;
-        case Exit::End: exits.push_back({LaneExit::End, {}, 0, 0}); break;
-        case Exit::Indirect: exits.push_back({LaneExit::Indirect, {}, 0, 0}); break;
-        case Exit::Branch:
-          exits.push_back({LaneExit::Branch, b.given(when[n].value_or(kFalse), cond[n]), x.taken, x.not_taken});
+        case Exit::Jump:
+          exits.push_back({LaneExit::Jump, {}, x.taken, 0});
           break;
+        case Exit::End:
+          exits.push_back({LaneExit::End, {}, 0, 0});
+          break;
+        case Exit::Indirect:
+          exits.push_back({LaneExit::Indirect, {}, 0, 0});
+          break;
+        case Exit::Branch: {
+          const Bool w = when[n].value_or(kFalse);
+          const Bool cn = cond[n];
+          Bool simplified;
+          if (!restrict_on) {
+            simplified = b.given(w, cn);
+          } else if (const auto cached = when_cache.find(w.id, cn.id)) {
+            simplified = *cached;
+          } else {
+            simplified = b.safe_restrict(w, cn);
+            when_cache.insert(w.id, cn.id, simplified);
+          }
+          exits.push_back({LaneExit::Branch, simplified, x.taken, x.not_taken});
+          break;
+        }
       }
     }
     if (b.overflow_) return std::unexpected(kTooLarge);
@@ -938,7 +1255,7 @@ struct Lanes {
         m = b.and_(m, known);
         if (!b.implies(m, stayed)) leaks.insert(site.block);
       }
-      left_out[site.block] = b.given(gone, cond[site.block]);
+      left_out[site.block] = b.given_or_restricted(gone, cond[site.block]);
     }
     if (!sites.empty() && b.overflow_) return std::unexpected(kTooLarge);
     Structured s;
@@ -994,8 +1311,10 @@ struct Lanes {
         m = b.atom(Atom::opaque(k.first, k.second), at);
       }
     }
-    if (derived) set_mask(k, m);
-    else other[k] = m;
+    if (derived)
+      set_mask(k, m);
+    else
+      other[k] = m;
     return {m, derived};
   }
 
@@ -1073,8 +1392,10 @@ struct Lanes {
         const i64 v = op.code <= 192 ? i64{op.code} - 128 : 192 - i64{op.code};
         return std::pair{constant(static_cast<u64>(v)), false};
       }
-      case Operand::Literal: return std::pair{constant(u64{op.literal}), false};
-      default: return std::nullopt;
+      case Operand::Literal:
+        return std::pair{constant(u64{op.literal}), false};
+      default:
+        return std::nullopt;
     }
   }
 
@@ -1285,7 +1606,7 @@ struct Lanes {
         if (a && a->second) {
           const Bool m = a->first;
           const Bool e = exec_now.value_or(kTrue);
-          const Bool own = b.given(m, e);
+          const Bool own = b.given_or_restricted(m, e);
           if (b.implies(m, e) &&
               std::ranges::all_of(b.support(own), [](const Atom& x) { return x.kind == Atom::Uniform; }))
             scc_lane[scc->id] = own;
@@ -1306,8 +1627,10 @@ struct Lanes {
       if ((select || name.contains("_co_ci_")) && v->src.size() > 2 && v->src[2].kind == Operand::Scalar &&
           v->src[2].code != gfx10::kNull) {
         if (const auto k = key_read(inst, v->src[2].code)) {
-          if (select) (void)mask(*k);
-          else seen.push_back(*k);
+          if (select)
+            (void)mask(*k);
+          else
+            seen.push_back(*k);
         }
       }
       if (name == "v_div_fmas_f32" || name == "v_div_fmas_f64")
@@ -1360,9 +1683,12 @@ struct Lanes {
     const auto scc = inst.read(Reg::scc());
     if (!scc) return kFalse;
     Bool set;
-    if (const auto q = scc_quad.find(scc->id); q != scc_quad.end()) set = q->second;
-    else if (const auto l = scc_lane.find(scc->id); l != scc_lane.end()) set = l->second;
-    else set = b.atom(Atom::uniform(*scc), born(*scc));
+    if (const auto q = scc_quad.find(scc->id); q != scc_quad.end())
+      set = q->second;
+    else if (const auto l = scc_lane.find(scc->id); l != scc_lane.end())
+      set = l->second;
+    else
+      set = b.atom(Atom::uniform(*scc), born(*scc));
     return n == "s_cbranch_scc1" ? set : b.not_(set);
   }
 
