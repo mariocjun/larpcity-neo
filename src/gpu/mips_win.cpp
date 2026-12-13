@@ -15,6 +15,8 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "larp/core/log.h"
 #include "larp/gpu/descriptor.h"
@@ -22,6 +24,7 @@
 #include "larp/gpu/frame.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/neo_card.h"
+#include "larp/gpu/texheap.h"
 
 namespace larp::gpu::mips {
 
@@ -383,6 +386,10 @@ struct Store {
     if (kept.empty()) return std::nullopt;
     const Name name = kept.begin()->second;
     kept.erase(kept.begin());
+    return drop_named(frame, name);
+  }
+
+  std::optional<u64> drop_named(u64 frame, const Name& name) {
     const auto it = by_name.find(name);
     if (it == by_name.end()) return std::nullopt;
     const u64 bytes = it->second.bytes;
@@ -392,6 +399,26 @@ struct Store {
     going.push_back(Going{host_started(), frame, bytes});
     if (g_hooks.cardmem_kept_dropped != nullptr) g_hooks.cardmem_kept_dropped(bytes);
     return bytes;
+  }
+
+  template <typename Pred>
+  u64 drop_where(u64 frame, Pred&& which) {
+    std::vector<u64> picked;
+    for (const auto& [since, name] : kept) {
+      const auto it = by_name.find(name);
+      if (it != by_name.end() && which(it->second)) picked.push_back(since);
+    }
+    u64 dropped = 0;
+    for (const u64 since : picked) {
+      const auto kt = kept.find(since);
+      if (kt != kept.end()) {
+        const Name name = kt->second;
+        kept.erase(kt);
+        (void)drop_named(frame, name);
+        ++dropped;
+      }
+    }
+    return dropped;
   }
 };
 
@@ -414,6 +441,42 @@ std::atomic<u64> g_buffers{0};
 
 std::mutex g_ops_mu;
 std::vector<Op> g_ops;
+
+constexpr u64 kCompactMostBytes = u64{32} << 20;
+constexpr usize kCompactMostTextures = 48;
+constexpr usize kCompactHeaps = 64;
+constexpr u64 kSparseMilli = 500;
+constexpr u64 kCompactEvery = 4;
+constexpr u32 kCompactMostRefused = 4;
+
+std::atomic<u64> g_compact_looks{0};
+std::atomic<u64> g_compacted[4]{};
+CompactGuard g_compact_guard{};
+
+std::optional<u32> single_plane_subresources(const resource::ResourceDesc& raw_desc) noexcept {
+  const auto& desc = reinterpret_cast<const D3D12_RESOURCE_DESC&>(raw_desc);
+  switch (desc.Format) {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
+    case DXGI_FORMAT_420_OPAQUE:
+    case DXGI_FORMAT_NV11:
+      return std::nullopt;
+    default:
+      break;
+  }
+  if (desc.SampleDesc.Count != 1) return std::nullopt;
+  const u32 slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : u32{desc.DepthOrArraySize};
+  return u32{desc.MipLevels} * slices;
+}
 
 // Textures made ahead (neo): the submission's mips_send makes an op's textures that are not made yet
 // (Hosted::texture, a placed resource on the card) while the GPU waits for that submission. Two threads of ours make
@@ -1109,6 +1172,7 @@ void reset() {
     Mips& m = mips_locked();
     m = Mips{};
     g_buffers.store(0, std::memory_order_relaxed);
+    g_compact_guard = CompactGuard{};
   }
   {
     const std::lock_guard lock(g_ops_mu);
@@ -1119,6 +1183,8 @@ void reset() {
     g_arena_seen.clear();
   }
   for (auto& w : g_wrong) w.store(0, std::memory_order_relaxed);
+  for (auto& c : g_compacted) c.store(0, std::memory_order_relaxed);
+  g_compact_looks.store(0, std::memory_order_relaxed);
   g_said.store(0, std::memory_order_relaxed);
   g_given_up.store(0, std::memory_order_relaxed);
   t_notes.clear();
@@ -1506,9 +1572,148 @@ u64 kept_bytes() {
   return mips_locked().store.kept_bytes;
 }
 
+void compact(Mips& m) {
+  if (!texheap::compact_enabled()) return;
+  if (g_compact_looks.fetch_add(1, std::memory_order_relaxed) % kCompactEvery != 0) return;
+  const auto blk = texheap::blocks();
+  const auto byt = texheap::bytes();
+  if (!blk || !byt) return;
+  const u64 pooled = (*blk)[1];
+  const u64 all = (*blk)[2];
+  const u64 taken_all = (*byt)[1];
+  const u64 own_heaps = all > pooled ? all - pooled : 0;
+  const u64 taken = taken_all > own_heaps ? taken_all - own_heaps : 0;
+  const u64 block = texheap::block_bytes();
+  if (!texheap::compaction_wanted(pooled, taken, block)) return;
+
+  const u64 frame = frame::current();
+  if (!g_compact_guard.may_run(frame, pooled, taken, block)) return;
+
+  const auto sparse_res = texheap::sparse(kSparseMilli, kCompactHeaps);
+  if (!sparse_res || sparse_res->first.empty() || sparse_res->second == 0) return;
+  const std::vector<u64>& sparse_heaps = sparse_res->first;
+
+  host::Host* const h = host::host();
+  if (h == nullptr || h->device == nullptr) return;
+
+  const auto rank = [&](u64 heap_id) -> std::optional<usize> {
+    if (heap_id == 0) return std::nullopt;
+    for (usize i = 0; i < sparse_heaps.size(); ++i) {
+      if (sparse_heaps[i] == heap_id) return i;
+    }
+    return std::nullopt;
+  };
+
+  // Kept textures in sparse heaps leave first: nothing shows them.
+  const u64 dropped = m.store.drop_where(frame, [&](const Stored& s) {
+    return s.hosted != nullptr && rank(s.hosted->heap()).has_value();
+  });
+  g_compacted[2].fetch_add(dropped, std::memory_order_relaxed);
+
+  struct Group {
+    usize rank = 0;
+    std::shared_ptr<Hosted> hosted;
+    std::optional<Name> name;
+    std::vector<u64> handles;
+  };
+  std::unordered_map<const Hosted*, Group> groups;
+  std::unordered_set<const Hosted*> blocked;
+
+  for (usize index = 0; index < m.slots.size(); ++index) {
+    const Slot& slot = m.slots[index];
+    if (!slot.record || !slot.record->shown || !slot.record->shown->hosted) continue;
+    const Record& r = *slot.record;
+    const std::shared_ptr<Hosted>& hosted = r.shown->hosted;
+    const std::optional<usize> at = rank(hosted->heap());
+    if (!at) continue;
+    const Hosted* const key = hosted.get();
+    const bool movable = r.changes.empty() && hosted->settled() &&
+                         (!r.loaded || (r.loaded->objects == 0 && !r.loaded->unsent.has_value() && r.loaded->sent));
+    if (!movable) {
+      blocked.insert(key);
+      continue;
+    }
+    const u64 handle = handle_of(static_cast<u32>(index), slot.generation);
+    auto [it, inserted] = groups.try_emplace(key, Group{*at, hosted, r.shown_name, {}});
+    (void)inserted;
+    it->second.handles.push_back(handle);
+  }
+
+  std::vector<Group> order;
+  order.reserve(groups.size());
+  for (auto& [key, g] : groups) {
+    if (blocked.contains(key)) continue;
+    bool exclusive = false;
+    if (g.name) {
+      const auto st = m.store.by_name.find(*g.name);
+      exclusive = st != m.store.by_name.end() && st->second.hosted == g.hosted &&
+                  usize{st->second.users} == g.handles.size();
+    } else {
+      exclusive = g.handles.size() == 1;
+    }
+    if (exclusive) order.push_back(std::move(g));
+  }
+  std::ranges::sort(order, [](const Group& a, const Group& b) { return a.rank < b.rank; });
+
+  usize moved = 0;
+  u64 bytes = 0;
+  u32 refused = 0;
+  for (Group& g : order) {
+    if (moved >= kCompactMostTextures || bytes >= kCompactMostBytes || refused >= kCompactMostRefused) break;
+    ID3D12Resource* const old_tex = g.hosted->made();
+    if (old_tex == nullptr) continue;
+    const std::optional<u32> sub_count = single_plane_subresources(g.hosted->desc());
+    if (!sub_count || *sub_count == 0) continue;
+    const auto relocated_tex = texheap::relocate(h->device, old_tex);
+    if (!relocated_tex) {
+      ++refused;
+      g_compacted[3].fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    std::shared_ptr<Hosted> next_hosted = g.hosted->moved(relocated_tex->first, relocated_tex->second);
+    std::vector<std::pair<u32, u32>> subs;
+    subs.reserve(*sub_count);
+    for (u32 i = 0; i < *sub_count; ++i) subs.emplace_back(i, i);
+    Op copy_op;
+    copy_op.kind = Op::Kind::Copy;
+    copy_op.from = g.hosted;
+    copy_op.into = next_hosted;
+    copy_op.subresources = std::move(subs);
+    std::vector<Op> ops;
+    ops.push_back(std::move(copy_op));
+
+    for (const u64 handle : g.handles) {
+      Record* const r = record_in(m.slots, handle, nullptr);
+      if (r == nullptr || !r->shown) continue;
+      const u32 first = r->shown->first;
+      std::shared_ptr<const Shape> shape = r->shown->shape;
+      exchange(handle, *r, first, shape, next_hosted, std::exchange(ops, {}));
+      r->shown = Shown{first, std::move(shape), next_hosted};
+    }
+    if (g.name) {
+      const auto st = m.store.by_name.find(*g.name);
+      if (st != m.store.by_name.end() && st->second.hosted == g.hosted) {
+        st->second.hosted = next_hosted;
+      }
+    }
+    ++moved;
+    bytes += relocated_tex->second;
+  }
+  g_compacted[0].fetch_add(static_cast<u64>(moved), std::memory_order_relaxed);
+  g_compacted[1].fetch_add(bytes, std::memory_order_relaxed);
+  (void)g_compact_guard.observe_pass(frame, pooled, taken, static_cast<u64>(moved), bytes, refused);
+}
+
 void submission() {
   const std::lock_guard lock(g_mu);
-  mips_locked().store.trim();
+  Mips& m = mips_locked();
+  m.store.trim();
+  compact(m);
+}
+
+std::array<u64, 4> compacted() noexcept {
+  return {g_compacted[0].load(std::memory_order_relaxed), g_compacted[1].load(std::memory_order_relaxed),
+          g_compacted[2].load(std::memory_order_relaxed), g_compacted[3].load(std::memory_order_relaxed)};
 }
 
 u64 hand_out_loaded(const Loaded& l) {

@@ -221,6 +221,15 @@ class Hosted {
   // Whether every list that runs after a write of a slot now is ordered
   // after its first copy.
   [[nodiscard]] bool copied_before_any_reader() const noexcept;
+  // Pool heap identifier (texheap::heap_of) once made; 0: own heap or unmade.
+  [[nodiscard]] u64 heap() const noexcept { return heap_.load(std::memory_order_relaxed); }
+  // First drain copy is behind every list and no further copies into it wait.
+  [[nodiscard]] bool settled() const noexcept {
+    return copied_before_any_reader() && queued.load(std::memory_order_relaxed) == 0;
+  }
+  // Relocated copy placed in a denser pool heap (`texture` in COPY_DEST, `bytes`
+  // on card): same description and resting state, already made.
+  [[nodiscard]] std::shared_ptr<Hosted> moved(ID3D12Resource* texture, u64 bytes) const;
   // Copies into it queued and not drained yet.
   std::atomic<u32> queued{0};
 
@@ -239,6 +248,7 @@ class Hosted {
   std::atomic<bool> left_{false};
   std::atomic<u32> entries_{0};
   u32 rest_ = kShaderRead;
+  std::atomic<u64> heap_{0};
 };
 
 // Why a view has no texture of the registry.

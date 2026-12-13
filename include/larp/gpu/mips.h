@@ -195,6 +195,8 @@ struct CpuImage {
 [[nodiscard]] u64 kept_bytes();
 // The store's look at the card's memory once a submission.
 void submission();
+// Streamed heap compaction counters since start: {moved, moved_bytes, kept_dropped, refused}.
+[[nodiscard]] std::array<u64, 4> compacted() noexcept;
 
 // A loaded texture at its place.
 struct Loaded {
@@ -322,6 +324,77 @@ struct Sizes {
 [[nodiscard]] Sizes sizes();
 // Tests: everything let go, the queue and the premises' counts with it.
 void reset();
+
+inline constexpr u64 kCompactGuardSettleFrames = 6;
+inline constexpr u64 kCompactGuardFutileBytes = u64{64} << 20;
+inline constexpr u32 kCompactGuardRefusedPasses = 6;
+inline constexpr u64 kCompactGuardCooldownFrames = 300;
+
+// Pure futility-cooldown state machine guarding streamed texture compaction
+// against futile GPU copy churn when non-streamed pools hold the card over target.
+struct CompactGuard {
+  u64 window_pooled = 0;
+  u64 window_frame = 0;
+  u64 futile_bytes = 0;
+  u32 refused_passes = 0;
+  u64 cooldown_until = 0;
+  u64 cooldown_free = 0;
+
+  constexpr void reset_window(u64 frame, u64 pooled) noexcept {
+    window_pooled = pooled;
+    window_frame = frame;
+    futile_bytes = 0;
+    refused_passes = 0;
+  }
+
+  [[nodiscard]] constexpr bool may_run(u64 frame, u64 pooled, u64 taken, u64 block) noexcept {
+    const u64 free_bytes = pooled > taken ? pooled - taken : 0;
+    if (frame < cooldown_until) {
+      const bool shrunk = window_pooled != 0 && pooled < window_pooled;
+      const u64 two_blocks = block > (~u64{0} >> 1) ? ~u64{0} : block * 2;
+      const u64 surge_cap = cooldown_free > ~u64{0} - two_blocks ? ~u64{0} : cooldown_free + two_blocks;
+      const bool free_surge = block != 0 && free_bytes >= surge_cap;
+      if (shrunk || free_surge) {
+        cooldown_until = 0;
+        reset_window(frame, pooled);
+        return true;
+      }
+      return false;
+    }
+    if (cooldown_until != 0) {
+      cooldown_until = 0;
+      window_pooled = 0;
+      futile_bytes = 0;
+      refused_passes = 0;
+    } else if (window_pooled != 0 && pooled < window_pooled) {
+      reset_window(frame, pooled);
+    }
+    return true;
+  }
+
+  constexpr bool observe_pass(u64 frame, u64 pooled, u64 taken, u64 moved, u64 moved_bytes, u32 refused) noexcept {
+    if (moved == 0 && refused == 0) {
+      if (window_pooled != 0 && pooled < window_pooled) reset_window(frame, pooled);
+      return false;
+    }
+    if (window_pooled == 0 || pooled != window_pooled) {
+      window_pooled = pooled;
+      window_frame = frame;
+      futile_bytes = moved_bytes;
+      refused_passes = (moved == 0 && refused > 0) ? 1u : 0u;
+      return false;
+    }
+    futile_bytes = futile_bytes > ~u64{0} - moved_bytes ? ~u64{0} : futile_bytes + moved_bytes;
+    refused_passes = (moved == 0 && refused > 0) ? (refused_passes < ~u32{0} ? refused_passes + 1 : ~u32{0}) : 0;
+    const bool settled = frame >= window_frame && (frame - window_frame) >= kCompactGuardSettleFrames;
+    if (settled && (futile_bytes >= kCompactGuardFutileBytes || refused_passes >= kCompactGuardRefusedPasses)) {
+      cooldown_until = frame > ~u64{0} - kCompactGuardCooldownFrames ? ~u64{0} : frame + kCompactGuardCooldownFrames;
+      cooldown_free = pooled > taken ? pooled - taken : 0;
+      return true;
+    }
+    return false;
+  }
+};
 
 }  // namespace detail
 
