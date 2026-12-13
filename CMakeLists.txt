@@ -428,6 +428,7 @@ target_sources(larp_gpu PRIVATE src/gpu/finals.cpp $<$<PLATFORM_ID:Windows>:src/
 
 # pager.rs.
 target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/pager_win.cpp>)
+target_link_libraries(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:synchronization>)
 
 # allocators.rs and poolheap.rs.
 target_sources(larp_gpu PRIVATE $<$<PLATFORM_ID:Windows>:src/gpu/allocators_win.cpp>
