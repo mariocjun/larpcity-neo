@@ -193,6 +193,7 @@ target_sources(larp_gpu PRIVATE src/gpu/shader_cache.cpp
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_state_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_created_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_blobs_win.cpp>
+  $<$<PLATFORM_ID:Windows>:src/gpu/pso_pack_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_translate_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_host_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/gpu/pipeline_make_win.cpp>
@@ -843,6 +844,7 @@ if(LARP_TESTS)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pipeline_ahead_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pipeline_async_test.cpp>)
   target_sources(larp_unit PRIVATE tests/unit/gpu/neo_blobs_test.cpp)
+  target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/pso_pack_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/samplers_places_test.cpp>)
   target_sources(larp_unit PRIVATE $<$<PLATFORM_ID:Windows>:tests/unit/gpu/manifest_neo_test.cpp>)
   target_sources(larp_unit PRIVATE tests/unit/gpu/neo_card_test.cpp)

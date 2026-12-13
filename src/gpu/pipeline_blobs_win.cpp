@@ -35,6 +35,7 @@
 #include "larp/core/prof.h"
 #include "larp/gpu/neo_blobs.h"
 #include "larp/gpu/pipeline_parts.h"
+#include "larp/gpu/pso_pack.h"
 
 namespace larp::gpu::pipeline::blobs {
 namespace {
@@ -123,6 +124,7 @@ struct Job {
   // title's creations, and the counts' line after it.
   Path dir;
   std::shared_ptr<Pending> pending;
+  std::shared_ptr<pso_pack::PsoPack> pack;
   std::string name;
   Blob blob;
   bool replace = false;
@@ -292,6 +294,7 @@ struct Found {
 
 // The entry named `name`: still in the writer's queue, or on disk.
 Found read(const detail::Store& store, std::string_view entry);
+std::shared_ptr<pso_pack::PsoPack> pack_of(const detail::Store& store) noexcept;
 
 // Removes a completed job's blob if a later job has not replaced it.
 void forget(Pending& pending, const std::string& entry, const Blob& blob) {
@@ -299,7 +302,7 @@ void forget(Pending& pending, const std::string& entry, const Blob& blob) {
     std::lock_guard lock(pending.mu);
     if (const auto it = pending.map.find(entry); it != pending.map.end() && it->second == blob) pending.map.erase(it);
   }
-  state().counts.queue.fetch_sub(1, std::memory_order_relaxed);
+  state().counts.queue.fetch_sub(1, std::memory_order_release);
 }
 
 // Writes the entry named `name` (the writer's thread): to a temporary name
@@ -424,18 +427,55 @@ bool send(Job job) {
         [&s] {
           for (;;) {
             Job next;
+            std::vector<Job> batch;
             {
               std::unique_lock lock(s.jobs_mu);
               s.jobs_cv.wait(lock, [&] { return !s.jobs.empty(); });
               next = std::move(s.jobs.front());
               s.jobs.pop_front();
+              if (next.blob != nullptr && next.pack != nullptr && key_from_hex(next.name).has_value()) {
+                batch.push_back(std::move(next));
+                while (batch.size() < 256 && !s.jobs.empty() && s.jobs.front().blob != nullptr &&
+                       s.jobs.front().pack == batch.front().pack &&
+                       key_from_hex(s.jobs.front().name).has_value()) {
+                  batch.push_back(std::move(s.jobs.front()));
+                  s.jobs.pop_front();
+                }
+              }
             }
             // LarpCity Neo (common/0005): the writer's priority for its queue.
             neo::blobs::writer_pace(s.counts.queue.load(std::memory_order_relaxed));
-            if (next.blob != nullptr) {
+            if (!batch.empty()) {
+              std::vector<pso_pack::BatchItem> items;
+              items.reserve(batch.size());
+              for (const Job& j : batch) {
+                items.push_back(pso_pack::BatchItem{*key_from_hex(j.name), *j.blob, j.replace});
+              }
+              const auto began = Clock::now();
+              u64 wrote_bytes = 0;
+              bool io_ok = true;
+              const usize wrote_n = batch.front().pack->append_batch(items, false, &wrote_bytes, &io_ok);
+              s.counts.write.add(Clock::now() - began);
+              if (io_ok) {
+                s.counts.written.fetch_add(wrote_n, std::memory_order_relaxed);
+                s.counts.written_bytes.fetch_add(wrote_bytes, std::memory_order_relaxed);
+              } else {
+                s.counts.write_failed.fetch_add(batch.size(), std::memory_order_relaxed);
+              }
+              for (Job& j : batch) {
+                j.pack.reset();
+                forget(*j.pending, j.name, j.blob);
+              }
+            } else if (next.blob != nullptr) {
               write(next.dir, next.name, *next.blob, next.replace);
               forget(*next.pending, next.name, next.blob);
             } else {
+              std::shared_ptr<pso_pack::PsoPack> active_pack;
+              {
+                std::lock_guard lock(s.dir_mu);
+                if (s.store != nullptr) active_pack = pack_of(*s.store);
+              }
+              if (active_pack != nullptr) (void)active_pack->flush_index();
               save_created();
               say("a save of the list");
             }
@@ -481,9 +521,14 @@ class Store {
     } else {
       entries = root / "blobs";
     }
+    if (entries && pso_pack::enabled()) {
+      pack = pso_pack::PsoPack::open(*entries);
+    }
   }
 
   std::optional<Path> entries;
+  std::shared_ptr<pso_pack::PsoPack> pack;
+  mutable pso_pack::SingleFlight single_flight;
   const std::shared_ptr<Pending> pending = std::make_shared<Pending>();
   // What `pending` retains for this process, with no `entries` (retain):
   // untouched while there is a writer. Always locked after `pending`.
@@ -500,6 +545,12 @@ class Store {
       if (pending->map.contains(std::string(entry))) return true;
     }
     if (!entries) return false;
+    if (pack != nullptr) {
+      if (const auto key = key_from_hex(entry)) {
+        if (pack->contains(*key)) return true;
+        if (!pack->has_legacy_dirs()) return false;
+      }
+    }
     std::error_code ec;
     const Path path = path_of(*entries, entry);
     if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
@@ -572,6 +623,8 @@ u64 store_retained_bytes(const Store& store) {
 
 namespace {
 
+std::shared_ptr<pso_pack::PsoPack> pack_of(const detail::Store& store) noexcept { return store.pack; }
+
 Found read(const detail::Store& store, std::string_view entry) {
   State& s = state();
   {
@@ -582,6 +635,23 @@ Found read(const detail::Store& store, std::string_view entry) {
   if (!store.entries) return {Found::Absent, nullptr};
   LARP_ZONE("pipeline blob: read");
   const auto began = Clock::now();
+  if (store.pack != nullptr) {
+    if (const auto key = key_from_hex(entry)) {
+      const pso_pack::ReadResult res = store.pack->read(*key);
+      if (res.kind == pso_pack::ReadResult::Has) {
+        s.counts.read.add(Clock::now() - began);
+        return {Found::Has, res.blob};
+      }
+      if (res.kind == pso_pack::ReadResult::Damaged) {
+        s.counts.read.add(Clock::now() - began);
+        return {Found::Damaged, nullptr};
+      }
+      if (!store.pack->has_legacy_dirs()) {
+        s.counts.read.add(Clock::now() - began);
+        return {Found::Absent, nullptr};
+      }
+    }
+  }
   bool missing = false;
   auto bytes = pipeline::detail::read_file(path_of(*store.entries, entry), &missing);
   Found found;
@@ -621,7 +691,7 @@ void keep(const detail::Store& store, std::string_view entry, Blob blob, bool re
   u64 peak = s.counts.queue_peak.load(std::memory_order_relaxed);
   while (peak < now && !s.counts.queue_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
   }
-  if (!send(Job{*store.entries, store.pending, std::string(entry), std::move(blob), replace})) {
+  if (!send(Job{*store.entries, store.pending, store.pack, std::string(entry), std::move(blob), replace})) {
     store.pending->map.erase(std::string(entry));
     s.counts.queue.fetch_sub(1, std::memory_order_relaxed);
   }
@@ -800,7 +870,71 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
   const auto began = Clock::now();
   std::string found;
   bool replace = false;
-  const Found on_file = run != nullptr ? read(*run, entry) : Found{};
+  bool follower_refused = false;
+  Found on_file = run != nullptr ? read(*run, entry) : Found{};
+  std::optional<Key128> sf_key;
+  pso_pack::SingleFlight::Ticket sf_ticket;
+  if (on_file.kind == Found::Absent && run != nullptr && pso_pack::enabled()) {
+    sf_key = key_from_hex(entry);
+    if (sf_key) {
+      sf_ticket = run->single_flight.acquire(*sf_key);
+      if (sf_ticket.leader) {
+        // Close the TOCTOU window where an earlier leader finished and published
+        // to pending/pack right between our initial read() and acquire().
+        on_file = read(*run, entry);
+      } else {
+        const Blob shared_blob = pso_pack::SingleFlight::wait(sf_ticket.slot);
+        if (shared_blob != nullptr && !shared_blob->empty()) {
+          if (t_warming.first && kind_name != "compute") {
+            t_warming = {true, true};
+            return kAbort;
+          }
+          const auto created_sf = Clock::now();
+          Hresult hr_sf;
+          {
+            const Call call("load", entry);
+            LARP_ZONE("pipeline: load");
+            hr_sf = create(shared_blob.get(), out);
+          }
+          if (hr_sf >= 0 && *out != nullptr) {
+            const auto driver_sf = Clock::now() - created_sf;
+            c.with_blob[kind].add(driver_sf);
+            note_in_play(true, driver_sf);
+            c.blob_bytes[kind].fetch_add(shared_blob->size(), std::memory_order_relaxed);
+            g_loaded.fetch_add(1, std::memory_order_relaxed);
+            if (pipeline_hooks().host_trail != nullptr) {
+              char text[64];
+              std::snprintf(text, sizeof text, " from its blob in %.1f ms", ms_since(began));
+              trail("pipeline blobs: created " + t_label + text);
+            }
+            return object::kOk;
+          }
+          *out = nullptr;
+          {
+            std::lock_guard lock(s.refused_mu);
+            ++s.refused[hr_sf];
+          }
+          found = "its blob refused: " + hresult_text(hr_sf);
+          replace = true;
+          follower_refused = true;
+        }
+      }
+    }
+  }
+  struct LeaderGuard {
+    const Store* run = nullptr;
+    Key128 key{};
+    std::shared_ptr<pso_pack::SingleFlight::Slot> slot;
+    Blob published;
+    ~LeaderGuard() {
+      if (run != nullptr && slot != nullptr) run->single_flight.finish(key, slot, std::move(published));
+    }
+  } sf_leader{sf_ticket.leader ? run : nullptr, sf_key.value_or(Key128{}), sf_ticket.slot,
+              (sf_ticket.leader && on_file.kind == Found::Has) ? on_file.blob : nullptr};
+  if (on_file.kind == Found::Has && t_warming.first && kind_name != "compute") {
+    t_warming = {true, true};
+    return kAbort;
+  }
   switch (on_file.kind) {
     case Found::Has: {
       const auto created = Clock::now();
@@ -826,6 +960,7 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
         return object::kOk;
       }
       *out = nullptr;
+      sf_leader.published.reset();
       bool first;
       {
         std::lock_guard lock(s.refused_mu);
@@ -842,8 +977,10 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
       break;
     }
     case Found::Absent:
-      c.absent.fetch_add(1, std::memory_order_relaxed);
-      found = "no blob";
+      if (!follower_refused) {
+        c.absent.fetch_add(1, std::memory_order_relaxed);
+        found = "no blob";
+      }
       break;
     case Found::Damaged:
       c.damaged.fetch_add(1, std::memory_order_relaxed);
@@ -891,6 +1028,7 @@ Hresult detail::pipeline_in(const Store* run, std::string_view entry, std::strin
   }
   c.get_blob.add(Clock::now() - asked);
   if (blob != nullptr && !blob->empty()) {
+    sf_leader.published = blob;
     keep(*run, entry, std::move(blob), replace);
   } else if (blob != nullptr) {
     c.blob_failed.fetch_add(1, std::memory_order_relaxed);
@@ -943,8 +1081,17 @@ void save_soon() {
 void end() {
   const auto began = Clock::now();
   // LarpCity Neo (common/0005): up to LARP_NEO_BLOB_FLUSH_S with the switch on, 2 s as the release without.
-  const auto limit = std::chrono::seconds(neo::blobs::end_wait(state().counts.queue.load(std::memory_order_relaxed)));
-  while (state().counts.queue.load(std::memory_order_relaxed) > 0 && Clock::now() - began < limit) Sleep(10);
+  const auto limit = std::chrono::seconds(neo::blobs::end_wait(state().counts.queue.load(std::memory_order_acquire)));
+  while (state().counts.queue.load(std::memory_order_acquire) > 0 && Clock::now() - began < limit) Sleep(10);
+  {
+    State& s = state();
+    std::shared_ptr<pso_pack::PsoPack> active_pack;
+    {
+      std::lock_guard lock(s.dir_mu);
+      if (s.store != nullptr) active_pack = s.store->pack;
+    }
+    if (active_pack != nullptr) (void)active_pack->flush_index();
+  }
   neo::blobs::ended(state().counts.queue.load(std::memory_order_relaxed),
                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began));
   say("the end");
@@ -1033,6 +1180,7 @@ void reset() {
   s.blobs_on.reset();
   s.retained_cap.reset();
   s.vkd3d_host.reset();
+  pso_pack::detail::reset();
 }
 
 }  // namespace detail
