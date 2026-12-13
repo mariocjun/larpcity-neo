@@ -4,9 +4,6 @@
 // (2024-2043), card_mapped_buffer (415), name, gpu_address; CopyHooks: shape (1939), buffer_from (2157-2160). Each
 // starts as the Rust's `host()?`: no host, no buffer. The buffers are held as HostRefs that give their reference back
 // through DeviceCalls::release.
-#include "larp/gpu/shadow_copy.h"
-#include "larp/gpu/shadow_lookup.h"
-
 #include <format>
 #include <optional>
 #include <string>
@@ -16,8 +13,13 @@
 #include "larp/gpu/host_buffers.h"
 #include "larp/gpu/host_device.h"
 #include "larp/gpu/hostmem.h"
+#include "larp/gpu/poolheap.h"
+#include "larp/gpu/shadow_copy.h"
+#include "larp/gpu/shadow_lookup.h"
 
+#ifdef _WIN32
 #include <d3d12.h>
+#endif
 
 namespace larp::gpu::host {
 
@@ -70,7 +72,11 @@ void fill_buffer_hooks() {
   lookup.owned_title_buffer = [](u64 size, void* heap, u64 offset) -> HostRef {
     Host* h = host();
     if (h == nullptr) return nullptr;
-    return held(h->owned_title_buffer(size, static_cast<ID3D12Heap*>(heap), offset));
+    auto* d3d_heap = static_cast<ID3D12Heap*>(heap);
+    if (d3d_heap != nullptr && poolheap::has_pending_tiled_buffer(d3d_heap, offset, size)) {
+      return held(poolheap::create_pending_tiled_buffer(h->device, d3d_heap, size));
+    }
+    return held(h->owned_title_buffer(size, d3d_heap, offset));
   };
   lookup.card_mapped_buffer = [](u64 size) -> shadow::Made {
     Host* h = host();

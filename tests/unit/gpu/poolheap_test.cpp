@@ -5,6 +5,12 @@
 
 #include <d3d12.h>
 #include <windows.h>
+#ifdef small
+#undef small
+#endif
+#ifdef near
+#undef near
+#endif
 
 #include <algorithm>
 #include <array>
@@ -13,12 +19,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "check.h"
 #include "larp/gpu/allocators.h"
 #include "larp/gpu/cardmem.h"
+#include "larp/gpu/host_list.h"
+#include "larp/gpu/host_order.h"
+#include "larp/gpu/host_sends.h"
 #include "larp/gpu/resource.h"
 
 using namespace larp;
@@ -836,4 +846,885 @@ TEST(gpu_poolheap_places_the_pools_host_copies_in_its_heaps) {
   gpu::cardmem::set_cardmem_hooks(card_before);
   gpu::cardmem::detail::reset();
   ph::set_poolheap_hooks(before);
+}
+
+TEST(gpu_poolheap_coalesce_tile_runs_merges_only_contiguous_virtual_and_physical_stretches) {
+  CHECK(pd::coalesce_tile_runs(std::span<const pd::TileMapping>{}).empty());
+  CHECK(pd::coalesce_tile_runs(std::span<const u32>{}).empty());
+
+  const u32 dense[] = {4, 5, 6, 0, 1, 9};
+  const std::vector<pd::TileRun> dense_runs = pd::coalesce_tile_runs(std::span<const u32>(dense));
+  const std::vector<pd::TileRun> expected_dense = {{0, 4, 3}, {3, 0, 2}, {5, 9, 1}};
+  CHECK(dense_runs == expected_dense);
+
+  // Repeated physical heap tile across consecutive virtual tiles must stay split.
+  const u32 repeated[] = {7, 7, 8};
+  const std::vector<pd::TileRun> rep_runs = pd::coalesce_tile_runs(std::span<const u32>(repeated));
+  const std::vector<pd::TileRun> expected_rep = {{0, 7, 1}, {1, 7, 2}};
+  CHECK(rep_runs == expected_rep);
+
+  // Unmapped virtual gap (virtual tile 2 missing) must NOT coalesce across virtual tile 2,
+  // even when physical heap tiles 5 and 6 are adjacent.
+  const pd::TileMapping gapped[] = {{0, 4}, {1, 5}, {3, 6}, {4, 7}};
+  const std::vector<pd::TileRun> gapped_runs = pd::coalesce_tile_runs(std::span<const pd::TileMapping>(gapped));
+  const std::vector<pd::TileRun> expected_gapped = {{0, 4, 2}, {3, 6, 2}};
+  CHECK(gapped_runs == expected_gapped);
+
+  // Unsorted / duplicate virtual tile entries normalize deterministically before coalescing.
+  const pd::TileMapping unsorted[] = {{2, 12}, {0, 10}, {1, 99}, {1, 11}};
+  const std::vector<pd::TileRun> norm_runs = pd::coalesce_tile_runs(std::span<const pd::TileMapping>(unsorted));
+  const std::vector<pd::TileRun> expected_norm = {{0, 10, 3}};
+  CHECK(norm_runs == expected_norm);
+}
+
+TEST(gpu_poolheap_tiled_packing_shrinks_footprint_and_preserves_page_sharing_invariant) {
+  // 1. 5-cycle (C_5) of 5 buffers of 2 pages each over 5 physical pages {0..4}:
+  //    Contiguous interval packing provably requires >= 6 pages (384 KiB),
+  //    while 64 KiB page-by-page tiled placement uses the exact 5 pages (320 KiB).
+  std::vector<pd::Span> c5_spans;
+  std::vector<ph::Page> c5_pages;
+  for (usize i = 0; i < 5; ++i) {
+    const usize base = i * 2 * kPage;
+    c5_spans.push_back({base, base + 2 * kPage});
+    c5_pages.push_back({base, {i, 1}});
+    c5_pages.push_back({base + kPage, {(i + 1) % 5, 1}});
+  }
+  const pd::Packing placed_c5 =
+      pd::pack(c5_spans, c5_pages, 1, [](usize) { return std::optional(pd::Size{2 * kPage, kPage, 0}); });
+  const pd::TiledPacking tiled_c5 = pd::pack_tiled(
+      c5_spans, c5_pages, 1, [](usize) { return std::optional(pd::Size{2 * kPage, kPage, 0}); },
+      [](usize) { return true; });
+  REQUIRE(placed_c5.heaps.size() == 1 && tiled_c5.heaps.size() == 1);
+  CHECK(placed_c5.heaps[0].first == 6 * kPage);
+  CHECK(tiled_c5.heaps[0].first == 5 * kPage);
+  CHECK(tiled_c5.heaps[0].first < placed_c5.heaps[0].first);
+  REQUIRE(tiled_c5.ones.size() == 5);
+  for (usize i = 0; i < 4; ++i) CHECK(tiled_c5.ones[i].runs.size() == 1 && tiled_c5.ones[i].runs[0].count == 2);
+  CHECK(tiled_c5.ones[4].runs.size() == 2);
+
+  // 2. Sparse virtual gaps + scattered physical pages: 4 buffers of 8 virtual pages (512 KiB each = 2 MiB virtual)
+  //    with only 10 distinct physical pages mapped at the ends of each buffer.
+  std::vector<pd::Span> gap_spans;
+  std::vector<ph::Page> gap_pages;
+  for (usize i = 0; i < 4; ++i) {
+    const usize base = i * 8 * kPage;
+    gap_spans.push_back({base, base + 8 * kPage});
+    gap_pages.push_back({base, {2 * i, 2}});
+    gap_pages.push_back({base + kPage, {2 * i + 1, 2}});
+    gap_pages.push_back({base + 7 * kPage, {8 + (i % 2), 2}});
+  }
+  const pd::Packing placed_gap =
+      pd::pack(gap_spans, gap_pages, 1, [](usize) { return std::optional(pd::Size{8 * kPage, kPage, 0}); });
+  const pd::TiledPacking tiled_gap = pd::pack_tiled(
+      gap_spans, gap_pages, 1, [](usize) { return std::optional(pd::Size{8 * kPage, kPage, 0}); },
+      [](usize) { return true; });
+  CHECK(placed_gap.heaps[0].first >= 16 * kPage);
+  CHECK(tiled_gap.heaps[0].first == 6 * kPage);
+
+  // 2b. Buffer-only / page-sharing regression: two pass-disjoint 16-page buffers (1.00 MiB each) sharing 1 physical
+  //     page {P0} (A = {P0, P1..P15}, B = {P0, Q1..Q15}, whole_tiles == 0) must reuse each other's tiles and take
+  //     16 * kPage (1.00 MiB <= placed), never 31 * kPage (tested with both lowest and highest shared page IDs).
+  for (const usize shared_id : {usize{0}, usize{999}}) {
+    const pd::Span share16_spans[] = {{0, 16 * kPage}, {16 * kPage, 32 * kPage}};
+    std::vector<ph::Page> share16_pages;
+    share16_pages.push_back({0, {shared_id, 3}});
+    for (usize p = 1; p < 16; ++p) share16_pages.push_back({p * kPage, {10 + p, 3}});
+    share16_pages.push_back({16 * kPage, {shared_id, 3}});
+    for (usize p = 1; p < 16; ++p) share16_pages.push_back({(16 + p) * kPage, {110 + p, 3}});
+    const auto sz16 = [](usize) { return std::optional(pd::Size{16 * kPage, kPage, 0}); };
+    const pd::Packing placed16 = pd::pack(share16_spans, share16_pages, 1, sz16);
+    const pd::TiledPacking tiled16 = pd::pack_tiled(share16_spans, share16_pages, 1, sz16, [](usize) { return true; });
+    REQUIRE(placed16.heaps.size() == 1 && tiled16.heaps.size() == 1 && tiled16.ones.size() == 2);
+    CHECK(placed16.heaps[0].first == 16 * kPage);
+    CHECK(tiled16.heaps[0].first == 16 * kPage);
+    CHECK(tiled16.heaps[0].first <= placed16.heaps[0].first);
+    for (const pd::TiledOne& o : tiled16.ones) {
+      std::vector<bool> seen(16, false);
+      usize count = 0;
+      for (const pd::TileRun& r : o.runs) {
+        for (u32 c = 0; c < r.count; ++c) {
+          REQUIRE(r.heap_tile + c < 16 && !seen[r.heap_tile + c]);
+          seen[r.heap_tile + c] = true;
+          ++count;
+        }
+      }
+      CHECK(count == 16);
+    }
+  }
+
+  // 3. 200 randomized mixed pools (whole aligned textures + 64 KiB tiled buffers):
+  //    verify zero non-sharing overlap on any 64 KiB heap tile, alignment preservation,
+  //    and distinct heap tiles per distinct physical page within each buffer.
+  u64 seed = 0x2545'f491'4f6c'dd1dull;
+  const auto rnd = [&](u64 mod) {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return seed % mod;
+  };
+  for (usize trial = 0; trial < 200; ++trial) {
+    const usize n = 2 + static_cast<usize>(rnd(28));
+    const usize phys_pool = 4 + static_cast<usize>(rnd(48));
+    std::vector<pd::Span> spans;
+    std::vector<ph::Page> pages;
+    std::vector<bool> is_buf(n, false);
+    std::vector<u64> sizes(n, 0);
+    std::vector<u64> aligns(n, kPage);
+    usize cursor = 0;
+    for (usize i = 0; i < n; ++i) {
+      const usize vpages = 1 + static_cast<usize>(rnd(8));
+      is_buf[i] = rnd(4) != 0;
+      aligns[i] = is_buf[i] ? kPage : (kPage << rnd(3));
+      sizes[i] = is_buf[i] ? (vpages * kPage) : ((vpages + static_cast<usize>(rnd(3))) * kPage);
+      const usize start = cursor;
+      const usize end = start + vpages * kPage;
+      spans.push_back({start, end});
+      for (usize v = 0; v < vpages; ++v) {
+        if (v == 0 || rnd(4) != 0) {
+          pages.push_back({start + v * kPage, {static_cast<usize>(rnd(phys_pool)), 9}});
+        }
+      }
+      cursor = end + kPage;
+    }
+    const pd::TiledPacking tp = pd::pack_tiled(
+        spans, pages, 1, [&](usize idx) { return std::optional(pd::Size{sizes[idx], aligns[idx], 0}); },
+        [&](usize idx) { return is_buf[idx]; });
+    const pd::TiledPacking tp_min = pd::pack_tiled(
+        spans, pages, 1, [&](usize idx) { return std::optional(pd::Size{sizes[idx], aligns[idx], 0}); },
+        [&](usize idx) { return is_buf[idx]; }, pd::Placer::Smallest);
+    REQUIRE(tp.heaps.size() == 1 && tp_min.heaps.size() == 1);
+    CHECK(tp_min.heaps[0].first <= tp.heaps[0].first);
+    for (const pd::TiledPacking* candidate : {&tp, &tp_min}) {
+      const usize heap_tiles = static_cast<usize>(candidate->heaps[0].first / kPage);
+      std::vector<std::vector<std::array<usize, 2>>> member_pages(candidate->ones.size());
+      for (usize k = 0; k < candidate->ones.size(); ++k) {
+        const auto [f, l] =
+            pd::under(pages, spans[candidate->ones[k].index].address, spans[candidate->ones[k].index].end);
+        for (usize p = f; p < l; ++p) member_pages[k].push_back(pages[p].page);
+      }
+      const pd::BitMatrix shares = pd::shares_of(member_pages);
+      std::vector<std::vector<usize>> on_tile(heap_tiles);
+      for (usize k = 0; k < candidate->ones.size(); ++k) {
+        const pd::TiledOne& o = candidate->ones[k];
+        if (!o.tiled) {
+          CHECK(o.offset % o.alignment == 0);
+          const usize t0 = static_cast<usize>(o.offset / kPage);
+          const usize t1 = static_cast<usize>((o.offset + o.size + kPage - 1) / kPage);
+          REQUIRE(t1 <= heap_tiles);
+          for (usize t = t0; t < t1; ++t) on_tile[t].push_back(k);
+        } else {
+          CHECK(!o.runs.empty());
+          for (const pd::TileRun& r : o.runs) {
+            REQUIRE(r.count > 0 && usize{r.heap_tile} + r.count <= heap_tiles);
+            REQUIRE(u64{r.virtual_tile + r.count} * kPage <= o.size);
+            for (u32 c = 0; c < r.count; ++c) on_tile[r.heap_tile + c].push_back(k);
+          }
+        }
+      }
+      for (const auto& occupants : on_tile) {
+        for (const usize a : occupants) {
+          for (const usize b : occupants) {
+            CHECK(a == b || shares.test(a, b));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(gpu_poolheap_runtime_switch_tier_fallback_and_batched_d3d12_tile_mappings) {
+  struct EnvRestore {
+    ~EnvRestore() {
+      SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", nullptr);
+      pd::reset();
+    }
+  } env_restore;
+
+  const ph::PoolheapHooks before = ph::poolheap_hooks();
+  const gpu::cardmem::CardmemHooks card_before = gpu::cardmem::cardmem_hooks();
+
+  // 1. Runtime env-var adherence (including ASCII whitespace trimming & case insensitivity).
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", nullptr);
+  pd::reset();
+  CHECK(!ph::tiled_enabled());
+
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", L" 0 ");
+  pd::reset();
+  CHECK(!ph::tiled_enabled());
+
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", L" off ");
+  pd::reset();
+  CHECK(!ph::tiled_enabled());
+
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", L" 1 ");
+  pd::reset();
+  CHECK(ph::tiled_enabled());
+
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", L"\tON\r\n");
+  pd::reset();
+  CHECK(ph::tiled_enabled());
+
+  if (!host_device()) {
+    std::printf("  (no host D3D12 device: D3D12 tiled poolheap test skipped)\n");
+    ph::set_poolheap_hooks(before);
+    return;
+  }
+
+  gpu::cardmem::CardmemHooks card;
+  card.host_initialized = [] { return true; };
+  card.host_video_memory = [](std::array<u64, 4>* out) {
+    *out = {u64{4} << 30, 0, 0, 0};
+    return true;
+  };
+  gpu::cardmem::set_cardmem_hooks(card);
+  gpu::cardmem::detail::reset();
+  if (!gpu::cardmem::share_pool()) {
+    std::printf("  (LARP_ALIAS_SHARE says no sharing: D3D12 tiled poolheap test skipped)\n");
+    gpu::cardmem::set_cardmem_hooks(card_before);
+    gpu::cardmem::detail::reset();
+    ph::set_poolheap_hooks(before);
+    return;
+  }
+
+  D3D12_COMMAND_QUEUE_DESC qdesc{};
+  qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  ID3D12CommandQueue* queue = nullptr;
+  REQUIRE(
+      SUCCEEDED(g_device->CreateCommandQueue(&qdesc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))) &&
+      queue != nullptr);
+
+  // Build a 5-buffer C_5 pool (each buffer 4 pages = 256 KiB over 10 physical pages = 640 KiB;
+  // placed intervals require 12 pages = 768 KiB).
+  const auto setup_c5_pool = [](u64 placement_id) {
+    g_pool = true;
+    g_busy = false;
+    g_placement = placement_id;
+    g_pages.clear();
+    for (usize i = 0; i < 5; ++i) {
+      const usize addr = kPool + i * 4 * kPage;
+      g_pages.push_back({addr + 0 * kPage, {2 * i + 0, 5}});
+      g_pages.push_back({addr + 1 * kPage, {2 * i + 1, 5}});
+      const usize next = (i + 1) % 5;
+      g_pages.push_back({addr + 2 * kPage, {2 * next + 0, 5}});
+      g_pages.push_back({addr + 3 * kPage, {2 * next + 1, 5}});
+      D3D12_RESOURCE_DESC bdesc;
+      ph::buffer_desc(4 * kPage, &bdesc);
+      ph::member(100 + i, addr, addr + 4 * kPage, bdesc, {});
+    }
+  };
+
+  ph::PoolheapHooks hooks = pool_hooks();
+  hooks.host_name = [](ID3D12Object*, std::string_view) {};
+  ph::set_poolheap_hooks(hooks);
+
+  // 2. Default =0 fallback: placed resources untouched (12 pages = 768 KiB, 0 UpdateTileMappings calls).
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", L"0");
+  pd::reset();
+  setup_c5_pool(10);
+  for (usize i = 0; i < 5; ++i) {
+    ID3D12Resource* res = ph::create_buffer(kPool + i * 4 * kPage, 4 * kPage, queue);
+    REQUIRE(res != nullptr);
+    res->Release();
+  }
+  CHECK(pd::tiled_stats().tiled_layouts == 0 && pd::tiled_stats().update_calls == 0);
+  CHECK(pd::last()[2] == 12 * kPage);
+
+  // 3. LARP_NEO_TILED_POOLHEAP=1 but Tier < 2: cleanly falls back to placed resources.
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", L" 1 ");
+  pd::reset();
+  pd::set_tiled_tier_override(static_cast<u32>(D3D12_TILED_RESOURCES_TIER_1));
+  setup_c5_pool(11);
+  for (usize i = 0; i < 5; ++i) {
+    ID3D12Resource* res = ph::create_buffer(kPool + i * 4 * kPage, 4 * kPage, queue);
+    REQUIRE(res != nullptr);
+    res->Release();
+  }
+  CHECK(ph::tiled_enabled());
+  CHECK(pd::tiled_stats().tiled_layouts == 0 && pd::tiled_stats().tiled_buffers == 0);
+  CHECK(pd::last()[2] == 12 * kPage);
+
+  // 4. LARP_NEO_TILED_POOLHEAP=" 1 " on Tier >= 2 host device: CreateReservedResource + coalesced single
+  //    batched UpdateTileMappings per buffer, 10-page (640 KiB) physical heap, and GPU aliasing verification.
+  D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+  const bool tier2_host = SUCCEEDED(g_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof opts)) &&
+                          opts.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2;
+  if (tier2_host) {
+    pd::reset();
+    setup_c5_pool(12);
+    std::vector<ID3D12Resource*> buffers;
+    for (usize i = 0; i < 5; ++i) {
+      ID3D12Resource* res = ph::create_buffer(kPool + i * 4 * kPage, 4 * kPage, queue);
+      REQUIRE(res != nullptr);
+      buffers.push_back(res);
+    }
+    const pd::TiledStats stats = pd::tiled_stats();
+    CHECK(stats.tiled_layouts == 1);
+    CHECK(stats.tiled_buffers == 5);
+    // Single batched UpdateTileMappings call per resource (5 calls for 5 buffers, NOT 20 per-tile calls).
+    CHECK(stats.update_calls == 5);
+    // Buffers 0..3 coalesce 4 contiguous tiles into 1 run each (4 runs); Buffer 4 wraps {8,9, 0,1} into 2 runs = 6
+    // total.
+    CHECK(stats.coalesced_runs == 6);
+    CHECK(stats.mapped_tiles == 20);
+    CHECK(pd::last()[2] == 10 * kPage);
+
+    // Execute real GPU copies proving Buffer 0 [0..128K) and Buffer 4 [128K..256K) share physical pages {0, 1},
+    // while Buffer 4 [0..128K) on physical pages {8, 9} stays isolated.
+    D3D12_HEAP_PROPERTIES upload_props{};
+    upload_props.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_HEAP_PROPERTIES readback_props{};
+    readback_props.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC staging_desc{};
+    ph::buffer_desc(4 * kPage, &staging_desc);
+    staging_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ID3D12Resource* upload = nullptr;
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandAllocator* cmd_alloc = nullptr;
+    ID3D12GraphicsCommandList* cmd_list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    if (SUCCEEDED(g_device->CreateCommittedResource(&upload_props, D3D12_HEAP_FLAG_NONE, &staging_desc,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&upload))) &&
+        SUCCEEDED(g_device->CreateCommittedResource(&readback_props, D3D12_HEAP_FLAG_NONE, &staging_desc,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource),
+                                                    reinterpret_cast<void**>(&readback))) &&
+        SUCCEEDED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                                   reinterpret_cast<void**>(&cmd_alloc))) &&
+        SUCCEEDED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmd_alloc, nullptr,
+                                              __uuidof(ID3D12GraphicsCommandList),
+                                              reinterpret_cast<void**>(&cmd_list))) &&
+        SUCCEEDED(
+            g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence)))) {
+      u8* mapped_up = nullptr;
+      REQUIRE(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped_up))) && mapped_up != nullptr);
+      // [0..128K): 0x3C (written to Buffer 0's shared tiles {0,1});
+      // [128K..256K): 0xA5 (written first to Buffer 4's private tiles {8,9}).
+      std::memset(mapped_up, 0x3C, 2 * kPage);
+      std::memset(mapped_up + 2 * kPage, 0xA5, 2 * kPage);
+      upload->Unmap(0, nullptr);
+
+      // Fill Buffer 4 [0..128K) with 0xA5 and [128K..256K) with 0xA5 first.
+      cmd_list->CopyBufferRegion(buffers[4], 0, upload, 2 * kPage, 2 * kPage);
+      cmd_list->CopyBufferRegion(buffers[4], 2 * kPage, upload, 2 * kPage, 2 * kPage);
+      D3D12_RESOURCE_BARRIER alias_to_b0{};
+      alias_to_b0.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+      alias_to_b0.Aliasing.pResourceBefore = buffers[4];
+      alias_to_b0.Aliasing.pResourceAfter = buffers[0];
+      cmd_list->ResourceBarrier(1, &alias_to_b0);
+
+      // Write 0x3C into Buffer 0 [0..128K) (shared physical pages {0,1}) and 0xA5 into Buffer 0 [128K..256K) ({2,3}).
+      cmd_list->CopyBufferRegion(buffers[0], 0, upload, 0, 2 * kPage);
+      D3D12_RESOURCE_BARRIER alias_to_b4{};
+      alias_to_b4.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+      alias_to_b4.Aliasing.pResourceBefore = buffers[0];
+      alias_to_b4.Aliasing.pResourceAfter = buffers[4];
+      D3D12_RESOURCE_BARRIER to_src{};
+      to_src.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      to_src.Transition.pResource = buffers[4];
+      to_src.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      to_src.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+      to_src.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      const D3D12_RESOURCE_BARRIER post_barriers[2] = {alias_to_b4, to_src};
+      cmd_list->ResourceBarrier(2, post_barriers);
+
+      cmd_list->CopyBufferRegion(readback, 0, buffers[4], 0, 4 * kPage);
+      CHECK(SUCCEEDED(cmd_list->Close()));
+      ID3D12CommandList* const exec_lists[] = {cmd_list};
+      queue->ExecuteCommandLists(1, exec_lists);
+      HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      REQUIRE(ev != nullptr);
+      CHECK(SUCCEEDED(queue->Signal(fence, 1)));
+      if (fence->GetCompletedValue() < 1) {
+        CHECK(SUCCEEDED(fence->SetEventOnCompletion(1, ev)));
+        WaitForSingleObject(ev, 5000);
+      }
+      CloseHandle(ev);
+
+      const u8* mapped_rb = nullptr;
+      REQUIRE(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<u8**>(&mapped_rb)))) &&
+              mapped_rb != nullptr);
+      // Buffer 4 [0..128K) (private pages {8,9}) kept 0xA5; [128K..256K) (shared pages {0,1}) reflects Buffer 0's 0x3C.
+      CHECK(mapped_rb[0] == 0xA5 && mapped_rb[2 * kPage - 1] == 0xA5);
+      CHECK(mapped_rb[2 * kPage] == 0x3C && mapped_rb[4 * kPage - 1] == 0x3C);
+      readback->Unmap(0, nullptr);
+    }
+    if (fence != nullptr) fence->Release();
+    if (cmd_list != nullptr) cmd_list->Release();
+    if (cmd_alloc != nullptr) cmd_alloc->Release();
+    if (readback != nullptr) readback->Release();
+    if (upload != nullptr) upload->Release();
+
+    // Deferred submission ticket hygiene + path (buffer -> has_pending_tiled_buffer(heap, offset, size) ->
+    // create_pending_tiled_buffer -> flush_tile_mappings).
+    const auto ticket_early = ph::buffer(kPool, 4 * kPage);
+    REQUIRE(ticket_early.has_value() && ticket_early->offset == 0);
+    CHECK(ph::has_pending_tiled_buffer(ticket_early->heap, 0, 4 * kPage));
+    // Non-zero offset (e.g. ownedslab sub-allocation) must never match a tiled buffer ticket.
+    CHECK(!ph::has_pending_tiled_buffer(ticket_early->heap, kPage, 4 * kPage));
+    // Early-return failure in create_pending_tiled_buffer (null device) must unconditionally clear t_pending_tiled.
+    CHECK(ph::create_pending_tiled_buffer(nullptr, ticket_early->heap, 4 * kPage) == nullptr);
+    CHECK(!ph::has_pending_tiled_buffer(ticket_early->heap, 0, 4 * kPage));
+    ticket_early->heap->Release();
+
+    // Calling texture(...) must clear any stale pending tiled buffer ticket on the current thread.
+    const auto ticket_tex = ph::buffer(kPool, 4 * kPage);
+    REQUIRE(ticket_tex.has_value());
+    CHECK(ph::has_pending_tiled_buffer(ticket_tex->heap, 0, 4 * kPage));
+    (void)ph::texture(kPool, target_desc(128, 128));
+    CHECK(!ph::has_pending_tiled_buffer(ticket_tex->heap, 0, 4 * kPage));
+    ticket_tex->heap->Release();
+
+    const auto placed_ticket = ph::buffer(kPool, 4 * kPage);
+    REQUIRE(placed_ticket.has_value());
+    CHECK(ph::has_pending_tiled_buffer(placed_ticket->heap, 0, 4 * kPage));
+    ID3D12Resource* deferred = ph::create_pending_tiled_buffer(g_device, placed_ticket->heap, 4 * kPage);
+    REQUIRE(deferred != nullptr);
+    CHECK(!ph::has_pending_tiled_buffer(placed_ticket->heap, 0, 4 * kPage));
+    CHECK(ph::hold(deferred, placed_ticket->heap));
+    CHECK(ph::has_pending_tile_mappings());
+    ph::flush_tile_mappings(queue);
+    CHECK(!ph::has_pending_tile_mappings());
+    CHECK(pd::tiled_stats().update_calls == 6);
+    deferred->Release();
+    placed_ticket->heap->Release();
+
+    for (ID3D12Resource* r : buffers) r->Release();
+  }
+
+  queue->Release();
+  g_pool = false;
+  pd::reset();
+  gpu::cardmem::set_cardmem_hooks(card_before);
+  gpu::cardmem::detail::reset();
+  ph::set_poolheap_hooks(before);
+}
+
+TEST(gpu_poolheap_7x_abba_tiled_layout_and_coalescing_benchmark) {
+  // Realistic pass-lifetime alias-pool buffer workload: 96 buffers across 96 MiB of virtual spans
+  // sharing 320 physical 64 KiB pages (20.00 MiB physical) in non-chordal pass groups with sparse gaps.
+  constexpr usize kNumBuffers = 96;
+  constexpr usize kPhysPages = 320;
+  std::vector<pd::Span> spans;
+  std::vector<ph::Page> pages;
+  spans.reserve(kNumBuffers);
+  usize at = 0;
+  u64 rng = 0x9e37'79b9'7f4a'7c15ull;
+  const auto next_rng = [&] {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+  };
+  for (usize i = 0; i < kNumBuffers; ++i) {
+    const usize vlen = 8 + static_cast<usize>(next_rng() % 17);  // 8..24 virtual pages
+    const usize start = at;
+    const usize end = start + vlen * kPage;
+    spans.push_back({start, end});
+    // Two contiguous physical stretches per buffer (simulating scattered OS/console page blocks) + 2-page gap.
+    const usize p_base0 = ((i * 11) % (kPhysPages - 16));
+    const usize p_base1 = ((i * 23 + 97) % (kPhysPages - 16));
+    const usize first_run = vlen / 2;
+    for (usize v = 0; v < first_run; ++v) pages.push_back({start + v * kPage, {p_base0 + v, 1}});
+    for (usize v = first_run + 2; v < vlen; ++v) {
+      pages.push_back({start + v * kPage, {p_base1 + (v - (first_run + 2)), 1}});
+    }
+    at = end;
+  }
+
+  const auto size_fn = [&](usize idx) {
+    return std::optional(pd::Size{static_cast<u64>(spans[idx].end - spans[idx].address), kPage, 0});
+  };
+  const pd::Packing base_pack = pd::pack(spans, pages, 1, size_fn);
+  const pd::TiledPacking tiled_pack = pd::pack_tiled(spans, pages, 1, size_fn, [](usize) { return true; });
+  REQUIRE(base_pack.heaps.size() == 1 && tiled_pack.heaps.size() == 1);
+  CHECK(tiled_pack.heaps[0].first < base_pack.heaps[0].first);
+
+  usize total_individual_tiles = 0;
+  usize total_coalesced_runs = 0;
+  for (const pd::TiledOne& o : tiled_pack.ones) {
+    total_coalesced_runs += o.runs.size();
+    for (const pd::TileRun& r : o.runs) total_individual_tiles += r.count;
+  }
+  CHECK(total_coalesced_runs < total_individual_tiles);
+
+  // 7x ABBA on D3D12 UpdateTileMappings: A = uncoalesced per-page UpdateTileMappings vs
+  // B = detail::coalesce_tile_runs single batched UpdateTileMappings per resource.
+  D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+  if (!host_device() || FAILED(g_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof opts)) ||
+      opts.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2) {
+    std::printf(
+        "  [poolheap-64k] footprint: placed=%.2f MiB -> tiled=%.2f MiB (tiles=%zu -> coalesced_runs=%zu; no Tier-2 "
+        "host for D3D12 ABBA)\n",
+        static_cast<double>(base_pack.heaps[0].first) / (1024.0 * 1024.0),
+        static_cast<double>(tiled_pack.heaps[0].first) / (1024.0 * 1024.0), total_individual_tiles,
+        total_coalesced_runs);
+    return;
+  }
+
+  D3D12_COMMAND_QUEUE_DESC qdesc{};
+  qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  ID3D12CommandQueue* queue = nullptr;
+  REQUIRE(
+      SUCCEEDED(g_device->CreateCommandQueue(&qdesc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))) &&
+      queue != nullptr);
+  D3D12_HEAP_DESC hdesc{};
+  hdesc.SizeInBytes = tiled_pack.heaps[0].first;
+  hdesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+  hdesc.Alignment = kPage;
+  hdesc.Flags =
+      opts.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2 ? D3D12_HEAP_FLAG_NONE : D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+  ID3D12Heap* heap = nullptr;
+  REQUIRE(SUCCEEDED(g_device->CreateHeap(&hdesc, __uuidof(ID3D12Heap), reinterpret_cast<void**>(&heap))) &&
+          heap != nullptr);
+
+  // Size the live D3D12 UpdateTileMappings 7x ABBA benchmark to the first 4 buffers (~56 tiles -> 8 runs
+  // in 4 batched calls vs ~56 unbatched WDDM UpdateGpuVirtualAddress calls) so 7x ABBA completes in ~1-3 s.
+  const usize bench_bufs = std::min<usize>(4, tiled_pack.ones.size());
+  usize bench_tiles = 0;
+  usize bench_runs = 0;
+  std::vector<ID3D12Resource*> reserved;
+  reserved.reserve(bench_bufs);
+  for (usize i = 0; i < bench_bufs; ++i) {
+    const pd::TiledOne& o = tiled_pack.ones[i];
+    bench_runs += o.runs.size();
+    for (const pd::TileRun& r : o.runs) bench_tiles += r.count;
+    D3D12_RESOURCE_DESC rdesc;
+    ph::buffer_desc(o.size, &rdesc);
+    ID3D12Resource* r = nullptr;
+    REQUIRE(SUCCEEDED(g_device->CreateReservedResource(&rdesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       __uuidof(ID3D12Resource), reinterpret_cast<void**>(&r))) &&
+            r != nullptr);
+    reserved.push_back(r);
+  }
+
+  const auto run_uncoalesced_a = [&]() -> double {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (usize i = 0; i < bench_bufs; ++i) {
+      for (const pd::TileRun& run : tiled_pack.ones[i].runs) {
+        for (u32 c = 0; c < run.count; ++c) {
+          const D3D12_TILED_RESOURCE_COORDINATE coord{run.virtual_tile + c, 0, 0, 0};
+          D3D12_TILE_REGION_SIZE reg{};
+          reg.NumTiles = 1;
+          reg.UseBox = FALSE;
+          const D3D12_TILE_RANGE_FLAGS flag = D3D12_TILE_RANGE_FLAG_NONE;
+          const UINT hoff = run.heap_tile + c;
+          const UINT cnt = 1;
+          queue->UpdateTileMappings(reserved[i], 1, &coord, &reg, heap, 1, &flag, &hoff, &cnt,
+                                    D3D12_TILE_MAPPING_FLAG_NONE);
+        }
+      }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::micro>(t1 - t0).count();
+  };
+
+  const auto run_coalesced_b = [&]() -> double {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (usize i = 0; i < bench_bufs; ++i) {
+      const auto& runs = tiled_pack.ones[i].runs;
+      const usize n = runs.size();
+      std::array<D3D12_TILED_RESOURCE_COORDINATE, 16> coords{};
+      std::array<D3D12_TILE_REGION_SIZE, 16> regs{};
+      std::array<D3D12_TILE_RANGE_FLAGS, 16> flags{};
+      std::array<UINT, 16> hoffs{};
+      std::array<UINT, 16> cnts{};
+      for (usize k = 0; k < n; ++k) {
+        coords[k] = {runs[k].virtual_tile, 0, 0, 0};
+        regs[k].NumTiles = runs[k].count;
+        regs[k].UseBox = FALSE;
+        flags[k] = D3D12_TILE_RANGE_FLAG_NONE;
+        hoffs[k] = runs[k].heap_tile;
+        cnts[k] = runs[k].count;
+      }
+      queue->UpdateTileMappings(reserved[i], static_cast<UINT>(n), coords.data(), regs.data(), heap,
+                                static_cast<UINT>(n), flags.data(), hoffs.data(), cnts.data(),
+                                D3D12_TILE_MAPPING_FLAG_NONE);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::micro>(t1 - t0).count();
+  };
+
+  // Warm-up pair before 7x ABBA rounds.
+  (void)run_uncoalesced_a();
+  (void)run_coalesced_b();
+
+  std::vector<double> samples_a;
+  std::vector<double> samples_b;
+  samples_a.reserve(14);
+  samples_b.reserve(14);
+  for (int round = 0; round < 7; ++round) {
+    samples_a.push_back(run_uncoalesced_a());
+    samples_b.push_back(run_coalesced_b());
+    samples_b.push_back(run_coalesced_b());
+    samples_a.push_back(run_uncoalesced_a());
+  }
+  std::sort(samples_a.begin(), samples_a.end());
+  std::sort(samples_b.begin(), samples_b.end());
+  const auto median_of = [](const std::vector<double>& s) { return 0.5 * (s[s.size() / 2 - 1] + s[s.size() / 2]); };
+  const auto iqr_of = [](const std::vector<double>& s) { return s[(3 * s.size()) / 4] - s[s.size() / 4]; };
+  const double med_a = median_of(samples_a);
+  const double med_b = median_of(samples_b);
+  std::printf(
+      "  [poolheap-64k 7x ABBA] 96-buf heap: placed=%.2f MiB -> tiled=%.2f MiB (-%.2f MiB, %zu tiles -> %zu runs); "
+      "UpdateTileMappings (%zu bufs, %zu tiles -> %zu runs): uncoalesced=%.1f us (IQR %.1f) vs batched=%.1f us (IQR "
+      "%.1f), speedup=%.2fx\n",
+      static_cast<double>(base_pack.heaps[0].first) / (1024.0 * 1024.0),
+      static_cast<double>(tiled_pack.heaps[0].first) / (1024.0 * 1024.0),
+      static_cast<double>(base_pack.heaps[0].first - tiled_pack.heaps[0].first) / (1024.0 * 1024.0),
+      total_individual_tiles, total_coalesced_runs, reserved.size(), bench_tiles, bench_runs, med_a, iqr_of(samples_a),
+      med_b, iqr_of(samples_b), med_b > 0.0 ? med_a / med_b : 0.0);
+
+  for (ID3D12Resource* r : reserved) r->Release();
+  heap->Release();
+  queue->Release();
+}
+
+TEST(gpu_poolheap_pending_tile_mappings_order_copy_and_readback_sends) {
+  namespace ho = larp::gpu::host;
+  namespace ls = larp::gpu::list;
+
+  struct EnvRestore {
+    ~EnvRestore() {
+      SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", nullptr);
+      pd::reset();
+    }
+  } env_restore;
+
+  if (!host_device()) return;
+  D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+  if (FAILED(g_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof opts)) ||
+      opts.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2) {
+    return;
+  }
+
+  const ph::PoolheapHooks ph_before = ph::poolheap_hooks();
+  const gpu::cardmem::CardmemHooks card_before = gpu::cardmem::cardmem_hooks();
+  const ho::ListsCalls lists_before = ho::lists_calls();
+  const ho::SendCalls sends_before = ho::send_calls();
+  const ho::OrderCalls order_before = ho::order_calls();
+
+  gpu::cardmem::CardmemHooks card;
+  card.host_initialized = [] { return true; };
+  card.host_video_memory = [](std::array<u64, 4>* out) {
+    *out = {u64{4} << 30, 0, 0, 0};
+    return true;
+  };
+  gpu::cardmem::set_cardmem_hooks(card);
+  gpu::cardmem::detail::reset();
+  if (!gpu::cardmem::share_pool()) {
+    gpu::cardmem::set_cardmem_hooks(card_before);
+    gpu::cardmem::detail::reset();
+    return;
+  }
+
+  D3D12_COMMAND_QUEUE_DESC qdesc{};
+  qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  ID3D12CommandQueue* d3d_queue = nullptr;
+  REQUIRE(SUCCEEDED(g_device->CreateCommandQueue(&qdesc, __uuidof(ID3D12CommandQueue),
+                                                 reinterpret_cast<void**>(&d3d_queue))) &&
+          d3d_queue != nullptr);
+
+  SetEnvironmentVariableW(L"LARP_NEO_TILED_POOLHEAP", L"1");
+  pd::reset();
+  ph::PoolheapHooks ph_hooks = pool_hooks();
+  ph_hooks.host_name = [](ID3D12Object*, std::string_view) {};
+  ph::set_poolheap_hooks(ph_hooks);
+
+  g_pool = true;
+  g_busy = false;
+  g_placement = 77;
+  g_pages.clear();
+  g_pages.push_back({kPool, {1, 7}});
+  g_pages.push_back({kPool + kPage, {2, 7}});
+  D3D12_RESOURCE_DESC bdesc;
+  ph::buffer_desc(2 * kPage, &bdesc);
+  ph::member(701, kPool, kPool + 2 * kPage, bdesc, {});
+
+  const auto queue_one_pending_tiled_buffer = [&]() -> ID3D12Resource* {
+    const auto placed = ph::buffer(kPool, 2 * kPage);
+    if (!placed) return nullptr;
+    ID3D12Resource* r = ph::create_pending_tiled_buffer(g_device, placed->heap, 2 * kPage);
+    placed->heap->Release();
+    return r;
+  };
+
+  struct FakeLease final : ls::HeldLease {
+    void closed() noexcept override {}
+  };
+  static std::vector<std::string> s_trace;
+  static bool s_readback = false;
+  static ID3D12CommandQueue* s_d3d_queue = nullptr;
+  static std::string s_list_tag = "L";
+  static std::string s_res_tag = "R";
+  static std::string s_copy_q = "COPY_Q";
+  static std::string s_gfx_q = "GFX_Q";
+  static std::string s_tiles_f = "TILES_F";
+  s_d3d_queue = d3d_queue;
+
+  ho::ListsCalls lc;
+  lc.closed_list = [](usize, ID3D12Device*) -> std::expected<ID3D12GraphicsCommandList*, ho::WinError> {
+    return reinterpret_cast<ID3D12GraphicsCommandList*>(&s_list_tag);
+  };
+  lc.open = [](usize, ID3D12GraphicsCommandList*) -> std::expected<std::unique_ptr<ls::HeldLease>, ho::WinError> {
+    return std::make_unique<FakeLease>();
+  };
+  lc.cast7 = [](ID3D12GraphicsCommandList* l) -> std::expected<ID3D12GraphicsCommandList7*, ho::WinError> {
+    return reinterpret_cast<ID3D12GraphicsCommandList7*>(l);
+  };
+  lc.cast_command_list = [](ID3D12GraphicsCommandList* l) -> std::expected<ID3D12CommandList*, ho::WinError> {
+    return reinterpret_cast<ID3D12CommandList*>(l);
+  };
+  lc.close = [](ID3D12GraphicsCommandList*) -> std::expected<void, ho::WinError> { return {}; };
+  lc.made_at = [](const char*, u64) {};
+  lc.create_fence = [](ID3D12Device*) -> ID3D12Fence* { return nullptr; };
+  lc.spawn = [](std::string, std::function<void()>) -> std::optional<std::string> { return std::nullopt; };
+  lc.release = [](void*) {};
+  lc.add_ref = [](void*) {};
+  lc.layer = [](ID3D12GraphicsCommandList*, bool, const char*) {};
+  lc.layer_close = [](ID3D12GraphicsCommandList*) {};
+  lc.log = [](Level, std::string_view) {};
+  ho::detail::reset_card_clock();
+  ho::set_lists_calls(lc);
+
+  ho::OrderCalls oc;
+  oc.completed = [](void*) -> u64 { return 0; };
+  oc.signal = [](void*, void*, u64 v) -> std::expected<void, ho::WinError> {
+    s_trace.push_back("signal_tiles_" + std::to_string(v));
+    return {};
+  };
+  oc.wait = [](void*, void*, u64 v) -> std::expected<void, ho::WinError> {
+    s_trace.push_back("wait_tiles_" + std::to_string(v));
+    return {};
+  };
+  oc.submit_zone = [](const std::function<void()>& f) { f(); };
+  oc.fail = [](std::string) {};
+  ho::set_order_calls(oc);
+
+  static ho::Host* s_active_host = nullptr;
+  ho::SendCalls sc;
+  sc.pieces_take = [] { return std::vector<gpu::pieces::CopyUp>{}; };
+  sc.owned_sends_waiting = [] { return true; };
+  sc.owned_sends = [](u64) {
+    std::vector<gpu::shadow::OwnedSend> v;
+    v.push_back(gpu::shadow::OwnedSend{{}, {}, 0, 64, usize{0}});
+    return v;
+  };
+  sc.copy_readback = [](const ho::SendRef&) { return s_readback; };
+  sc.copy_uploaded = [](const ho::SendRef&) { return false; };
+  sc.copy_buffer = [](const ho::SendRef&) { return reinterpret_cast<ID3D12Resource*>(&s_res_tag); };
+  sc.heap_queued = [] { return false; };
+  sc.sparse_send = [] {
+    if (ph::has_pending_tile_mappings() && s_active_host != nullptr) {
+      ho::tiles_send(*s_active_host, false, [](void*) {
+        s_trace.push_back("flush_tiles");
+        ph::flush_tile_mappings(s_d3d_queue);
+      });
+      ho::geometry_tiles_sent(*s_active_host);
+    }
+  };
+  sc.copies_behind_tiles = [](ho::Host& h) { ho::copies_behind_tiles(h); };
+  sc.graphics_send = [](ho::Host&, usize, const std::function<bool(const ho::Touch&)>&) {};
+  sc.opt_copy_batch = [] { return true; };
+  sc.opt_early_copy_signal = [] { return false; };
+  sc.retire_kept = [](ho::SendKept) {};
+  sc.retire_copy = [](ho::SendRef) {};
+  sc.release_ups = [](usize, std::vector<ho::SendKept>) {};
+  sc.release_sent = [](usize, std::vector<gpu::pieces::CopyUp>, std::vector<ho::SendKept>, std::vector<ho::SendRef>) {};
+  sc.uav_barrier = [](ID3D12GraphicsCommandList*) { s_trace.push_back("uav_barrier"); };
+  sc.copy_region = [](ID3D12GraphicsCommandList*, ID3D12Resource*, u64, ID3D12Resource*, u64, u64) {
+    s_trace.push_back("copy_region");
+  };
+  sc.copy_barrier = [](ID3D12GraphicsCommandList7*) {};
+  sc.execute = [](void* q, ID3D12CommandList*) { s_trace.push_back(q == &s_copy_q ? "exec_copy" : "exec_gfx"); };
+  sc.signal = [](void*, void*, u64) -> std::expected<void, ho::WinError> { return {}; };
+  sc.wait = [](void*, void*, u64) -> std::expected<void, ho::WinError> { return {}; };
+  sc.completed = [](void*) -> u64 { return 0; };
+  sc.behind = [](usize, u8) {};
+  sc.fail = [](std::string) {};
+  ho::set_send_calls(sc);
+
+  const auto clear_pools = [] {
+    ho::ListPools& p = ho::list_pools();
+    std::vector<ho::CopyList> cl = std::move(p.copy_lists);
+    std::vector<ho::SmallList> sl = std::move(p.small_lists);
+    p.copy_lists.clear();
+    p.small_lists.clear();
+    p.copies_unsignalled.store(false);
+  };
+
+  ho::Host host;
+  host.copy_queue = &s_copy_q;
+  host.queues[0] = &s_gfx_q;
+  host.tiles_fence = &s_tiles_f;
+  s_active_host = &host;
+
+  // 1. small_and_heap_send with pieces.empty() and copy-queue `up` upload:
+  //    flushes pending tile mappings on kGraphics, signals tiles_fence (1), waits on copy_queue (1), THEN copies.
+  ID3D12Resource* r1 = queue_one_pending_tiled_buffer();
+  REQUIRE(r1 != nullptr && ph::has_pending_tile_mappings());
+  s_trace.clear();
+  s_readback = false;
+  ho::small_and_heap_send(host, 1);
+  CHECK(!ph::has_pending_tile_mappings());
+  CHECK((s_trace ==
+         std::vector<std::string>{"flush_tiles", "signal_tiles_1", "wait_tiles_1", "copy_region", "exec_copy"}));
+  clear_pools();
+  r1->Release();
+
+  // 2. small_and_heap_send with graphics-queue `owned` (readback) upload:
+  //    flushes pending tile mappings on kGraphics BEFORE readback_up executes on kGraphics.
+  ID3D12Resource* r2 = queue_one_pending_tiled_buffer();
+  REQUIRE(r2 != nullptr && ph::has_pending_tile_mappings());
+  s_trace.clear();
+  s_readback = true;
+  ho::small_and_heap_send(host, 2);
+  CHECK(!ph::has_pending_tile_mappings());
+  CHECK(
+      (s_trace == std::vector<std::string>{"flush_tiles", "signal_tiles_2", "uav_barrier", "copy_region", "exec_gfx"}));
+  clear_pools();
+  r2->Release();
+
+  // 3. small_send (!opt_copy_batch) with `up` and with `owned`, plus no-pending-tiles baseline (=0 path untouched).
+  ID3D12Resource* r3 = queue_one_pending_tiled_buffer();
+  REQUIRE(r3 != nullptr && ph::has_pending_tile_mappings());
+  s_trace.clear();
+  s_readback = false;
+  ho::small_send(host, 3);
+  CHECK(!ph::has_pending_tile_mappings());
+  CHECK((s_trace ==
+         std::vector<std::string>{"flush_tiles", "signal_tiles_3", "wait_tiles_3", "copy_region", "exec_copy"}));
+  clear_pools();
+  r3->Release();
+
+  ID3D12Resource* r4 = queue_one_pending_tiled_buffer();
+  REQUIRE(r4 != nullptr && ph::has_pending_tile_mappings());
+  s_trace.clear();
+  s_readback = true;
+  ho::small_send(host, 4);
+  CHECK(!ph::has_pending_tile_mappings());
+  CHECK(
+      (s_trace == std::vector<std::string>{"flush_tiles", "signal_tiles_4", "uav_barrier", "copy_region", "exec_gfx"}));
+  clear_pools();
+  r4->Release();
+
+  // Baseline with zero pending tile mappings: zero tile flushes, zero fence signals/waits.
+  s_trace.clear();
+  s_readback = false;
+  ho::small_and_heap_send(host, 5);
+  CHECK((s_trace == std::vector<std::string>{"copy_region", "exec_copy"}));
+  clear_pools();
+
+  s_active_host = nullptr;
+  host.copy_queue = nullptr;
+  host.queues = {nullptr, nullptr};
+  host.tiles_fence = nullptr;
+  d3d_queue->Release();
+  g_pool = false;
+  ho::set_order_calls(order_before);
+  ho::set_send_calls(sends_before);
+  ho::set_lists_calls(lists_before);
+  ho::detail::reset_card_clock();
+  gpu::cardmem::set_cardmem_hooks(card_before);
+  gpu::cardmem::detail::reset();
+  ph::set_poolheap_hooks(ph_before);
 }

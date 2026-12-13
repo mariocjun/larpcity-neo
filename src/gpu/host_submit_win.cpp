@@ -1,10 +1,9 @@
 // host_submit.h's real calls (D3D12 and the functions of other steps on master) and fill_submit_hooks().
 #include "larp/gpu/shadow_copy.h"
 #include "larp/gpu/shadow_lookup.h"
-
-#include "larp/gpu/host_submit.h"
-
-#include <d3d12.h>
+#ifdef near
+#undef near
+#endif
 
 #include <mutex>
 
@@ -25,15 +24,21 @@
 #include "larp/gpu/host_retire.h"
 #include "larp/gpu/host_sends.h"
 #include "larp/gpu/host_settle.h"
+#include "larp/gpu/host_submit.h"
 #include "larp/gpu/host_texsends.h"
 #include "larp/gpu/host_window.h"
 #include "larp/gpu/hudless.h"
 #include "larp/gpu/perf_flags.h"
 #include "larp/gpu/pix.h"
+#include "larp/gpu/poolheap.h"
 #include "larp/gpu/queues.h"
 #include "larp/gpu/slotfree.h"
 #include "larp/gpu/sparse.h"
 #include "larp/gpu/watch.h"
+
+#ifdef _WIN32
+#include <d3d12.h>
+#endif
 
 namespace larp::gpu::host {
 
@@ -140,7 +145,15 @@ SubmitCalls real_submit_calls() noexcept {
   r.ask_once_end = [] { watch::ask_once_end(); };
   r.make_waiting = [] { descriptor::make_waiting(); };
   r.slotfree_send = [] { slotfree::send(); };
-  r.sparse_send = [] { sparse::send(); };
+  r.sparse_send = [] {
+    sparse::send();
+    if (poolheap::has_pending_tile_mappings()) {
+      if (Host* h = host()) {
+        tiles_send(*h, false, [](void* q) { poolheap::flush_tile_mappings(static_cast<ID3D12CommandQueue*>(q)); });
+        geometry_tiles_sent(*h);
+      }
+    }
+  };
   r.heapfeed_queued = [] { return heapfeed::queued(); };
   r.heapfeed_send = [](u64 number) { heapfeed::send(number); };
   r.layers_before = [](usize run, usize queue) { cardzones::layers_before(run, queue); };
