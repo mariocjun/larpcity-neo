@@ -45,7 +45,7 @@ struct Source {
 
 // Global translator switches. LARP_NO_LIVE_QUADS is keyed separately by
 // rules_for, so selecting a pixel program leaves unrelated entries usable.
-inline constexpr std::array<std::string_view, 13> kSwitches = {
+inline constexpr std::array<std::string_view, 14> kSwitches = {
     "LARP_TABLE_BOUNDS",
     "LARP_DXIL_LAYOUT",
     "LARP_WIDE_SMEM",
