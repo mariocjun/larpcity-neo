@@ -33,7 +33,9 @@
 // HeapfeedHooks until they are ported.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
@@ -214,7 +216,99 @@ void set_heapfeed_hooks(const HeapfeedHooks& hooks) noexcept;
 // heapfeed_layer_wrote.
 void install();
 
+// Opt-in Neo switch LARP_NEO_HEAP_COALESCE=1 (also honoring LARP_HEAP_COALESCE=1,
+// default off; Neo patch 0206 / upstream #936).
+[[nodiscard]] bool coalesce_enabled();
+
 namespace detail {
+
+inline constexpr usize kSmallMax = 4096;
+inline constexpr u64 kCoalesceGap = 512;
+inline constexpr usize kScratchCap = usize{4} << 20;
+inline constexpr usize kMaxPendingWrites = 8192;
+inline constexpr u64 kMaxSpanBytes = u64{256} << 10;
+inline constexpr u64 kMaxBridgedGapBytes = u64{512} << 10;
+
+struct SmallWrite {
+  u64 at = 0;
+  u32 scratch_off = 0;
+  u32 len = 0;
+  friend constexpr bool operator==(const SmallWrite&, const SmallWrite&) = default;
+};
+
+struct CoalescedBlock {
+  u64 start = 0;
+  u64 end = 0;
+  usize first = 0;
+  usize count = 0;
+  bool has_overlap = false;
+  friend constexpr bool operator==(const CoalescedBlock&, const CoalescedBlock&) = default;
+};
+
+[[nodiscard]] constexpr bool pending_over_cap(usize pending, usize scratch, usize next) noexcept {
+  return pending >= kMaxPendingWrites || scratch > kScratchCap || next > kScratchCap - scratch;
+}
+
+[[nodiscard]] bool intersects_sorted(usize from, usize to, std::span<const std::pair<usize, usize>> skip) noexcept;
+
+void coalesce_spans_into(std::span<SmallWrite> writes, usize heap_start,
+                         std::span<const std::pair<usize, usize>> cards_own, u64 max_gap, u64 max_span,
+                         u64 max_total_gap, std::vector<CoalescedBlock>& out);
+
+template <typename ReadGap>
+void assemble_block(u64 span_start, u64 span_end, std::span<SmallWrite> group, std::span<const u8> scratch,
+                    std::vector<u8>& out, ReadGap&& read_gap) {
+  const usize block_len = static_cast<usize>(span_end - span_start);
+  out.assign(block_len, 0);
+  if (group.size() > 1 &&
+      !std::ranges::is_sorted(group, [](const SmallWrite& a, const SmallWrite& b) { return a.at < b.at; })) {
+    std::ranges::sort(group, [](const SmallWrite& a, const SmallWrite& b) {
+      return a.at != b.at ? a.at < b.at : a.scratch_off < b.scratch_off;
+    });
+  }
+  u64 cursor = span_start;
+  for (const SmallWrite& w : group) {
+    const u64 a = std::max(w.at, span_start);
+    const u64 b = std::min(w.at + u64{w.len}, span_end);
+    if (a >= b) continue;
+    if (a > cursor) {
+      const usize gap_len = static_cast<usize>(a - cursor);
+      const usize dst_off = static_cast<usize>(cursor - span_start);
+      read_gap(cursor, std::span<u8>(out.data() + dst_off, gap_len));
+    }
+    if (b > cursor) cursor = b;
+  }
+  if (cursor < span_end) {
+    const usize gap_len = static_cast<usize>(span_end - cursor);
+    const usize dst_off = static_cast<usize>(cursor - span_start);
+    read_gap(cursor, std::span<u8>(out.data() + dst_off, gap_len));
+  }
+  if (group.size() > 1) {
+    std::ranges::sort(group, [](const SmallWrite& a, const SmallWrite& b) { return a.scratch_off < b.scratch_off; });
+  }
+  for (const SmallWrite& w : group) {
+    const u64 a = std::max(w.at, span_start);
+    const u64 b = std::min(w.at + u64{w.len}, span_end);
+    if (a >= b) continue;
+    const usize dst_off = static_cast<usize>(a - span_start);
+    const usize trim = static_cast<usize>(a - w.at);
+    const usize len = static_cast<usize>(b - a);
+    const usize src_off = usize{w.scratch_off} + trim;
+    std::memcpy(out.data() + dst_off, scratch.data() + src_off, len);
+  }
+}
+
+void compact_pending_writes(std::span<SmallWrite> pending, std::vector<u8>& scratch);
+
+[[nodiscard]] bool pending_conflicts(std::span<const SmallWrite> pending, u64 min_at, u64 max_end, u64 rel_from,
+                                     u64 rel_to, u64 pad) noexcept;
+
+// Z3-verified clipped retention on partial staging OOM retry: drops completely
+// flushed earlier groups (< first_unflushed) and clips any straddling writes in
+// the active split overlap group to `>= clip_start` so already-flushed prefix
+// windows are never re-uploaded.
+void clip_unflushed_writes(std::vector<SmallWrite>& writes, usize first_unflushed, u64 clip_start,
+                           usize clip_group_count);
 
 inline constexpr usize kCounts = 2 * kEvents + 6;
 inline constexpr usize kRefused = 2 * kEvents;

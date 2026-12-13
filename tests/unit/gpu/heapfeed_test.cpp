@@ -17,6 +17,7 @@
 #include "check.h"
 #include "larp/gpu/heapfeed.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/perf_flags.h"
 #include "larp/gpu/queue.h"
 #include "larp/gpu/staging.h"
@@ -683,4 +684,134 @@ TEST(gpu_heapfeed_concurrent_append_and_drain_never_hides_a_nonempty_queue) {
   free_blocks();
   hf::set_heapfeed_hooks(before);
   st::set_staging_hooks(staging_before);
+}
+
+TEST(gpu_heapfeed_coalescer_cards_own_lww_split_and_clipped_oom_retry) {
+  static_assert(!hd::pending_over_cap(hd::kMaxPendingWrites - 1, 0, 1));
+  static_assert(hd::pending_over_cap(hd::kMaxPendingWrites, 0, 1));
+  static_assert(!hd::pending_over_cap(0, hd::kScratchCap - 1, 1));
+  static_assert(hd::pending_over_cap(0, hd::kScratchCap, 1));
+  static_assert(hd::pending_over_cap(0, hd::kScratchCap - 8, 9));
+
+  // 1. Overlapping, touching, and nearby gap bridging strictly outside cards_own:
+  {
+    const usize heap_start = 0x1000'0000;
+    const std::pair<usize, usize> cards_own[] = {{heap_start + 500, heap_start + 600}};
+    std::vector<hd::SmallWrite> writes = {
+        {0, 0, 64},
+        {32, 64, 64},     // overlaps first write -> merges (has_overlap = true)
+        {224, 128, 64},   // 128 B gap <= 512, outside cards_own -> merges
+        {620, 192, 32},   // crosses cards_own [500, 600) -> MUST NOT merge
+        {652, 224, 32},   // touching -> merges
+        {2000, 256, 16},  // gap > 512 -> separate block
+    };
+    std::vector<hd::CoalescedBlock> blocks;
+    hd::coalesce_spans_into(writes, heap_start, cards_own, 512, hd::kMaxSpanBytes, hd::kMaxBridgedGapBytes, blocks);
+    REQUIRE(blocks.size() == 3);
+    CHECK(blocks[0].start == 0 && blocks[0].end == 288 && blocks[0].has_overlap && blocks[0].count == 3);
+    CHECK(blocks[1].start == 620 && blocks[1].end == 684 && !blocks[1].has_overlap && blocks[1].count == 2);
+    CHECK(blocks[2].start == 2000 && blocks[2].end == 2016 && !blocks[2].has_overlap && blocks[2].count == 1);
+  }
+
+  // 2. Chronological snapshot replay + CPU gap fill + Z3 BUG5/FIX5 split-window partial OOM retry clipping:
+  {
+    const usize heap_start = 0x5000'0000;
+    const u64 max_span = 128;
+    std::vector<u8> scratch;
+    const auto push = [&](u64 at, u8 fill_byte, usize n) {
+      const u32 off = static_cast<u32>(scratch.size());
+      scratch.insert(scratch.end(), n, fill_byte);
+      return hd::SmallWrite{at, off, static_cast<u32>(n)};
+    };
+    // Older write straddling the 128-byte split boundary [104..160) = 0x11:
+    const hd::SmallWrite w_old = push(104, 0x11, 56);
+    // Leading write [0..100) = 0x22 (overlaps w_new on [96..100) to form a 160-byte overlap chain > 128):
+    const hd::SmallWrite w_head = push(0, 0x22, 100);
+    // Newer write [96..136) = 0x99 (wins over w_head on [96..100) and over w_old on [104..136)):
+    const hd::SmallWrite w_new = push(96, 0x99, 40);
+
+    std::vector<hd::SmallWrite> writes = {w_old, w_head, w_new};
+    std::vector<hd::CoalescedBlock> blocks;
+    hd::coalesce_spans_into(writes, heap_start, {}, 0, max_span, hd::kMaxBridgedGapBytes, blocks);
+    REQUIRE(blocks.size() == 2);
+    REQUIRE(blocks[0].start == 0 && blocks[0].end == 128);
+    REQUIRE(blocks[1].start == 128 && blocks[1].end == 160);
+
+    std::vector<u8> gpu(160, 0);
+    std::vector<u8> out;
+    // Flush split[0] ([0..128)):
+    hd::assemble_block(blocks[0].start, blocks[0].end,
+                       std::span<hd::SmallWrite>(writes.data() + blocks[0].first, blocks[0].count), scratch, out,
+                       [](u64, std::span<u8>) { CHECK(false); });
+    REQUIRE(out.size() == 128);
+    std::memcpy(gpu.data() + blocks[0].start, out.data(), out.size());
+
+    // Simulate staging OOM at split[1] (clip_start = 128): clipped retry must NEVER re-emit < 128!
+    hd::clip_unflushed_writes(writes, blocks[1].first, blocks[1].start, blocks[1].count);
+    for (const hd::SmallWrite& w : writes) CHECK(w.at >= 128);
+
+    std::vector<hd::CoalescedBlock> retry_blocks;
+    hd::coalesce_spans_into(writes, heap_start, {}, 0, max_span, hd::kMaxBridgedGapBytes, retry_blocks);
+    REQUIRE(retry_blocks.size() == 1);
+    REQUIRE(retry_blocks[0].start == 128 && retry_blocks[0].end == 160);
+    hd::assemble_block(retry_blocks[0].start, retry_blocks[0].end,
+                       std::span<hd::SmallWrite>(writes.data() + retry_blocks[0].first, retry_blocks[0].count), scratch,
+                       out, [](u64, std::span<u8>) { CHECK(false); });
+    REQUIRE(retry_blocks[0].start + out.size() <= gpu.size());
+    std::memcpy(gpu.data() + retry_blocks[0].start, out.data(), out.size());
+
+    for (usize i = 0; i < 96; ++i) CHECK(gpu[i] == 0x22);
+    for (usize i = 96; i < 136; ++i) CHECK(gpu[i] == 0x99);
+    for (usize i = 136; i < 160; ++i) CHECK(gpu[i] == 0x11);
+  }
+
+  // 3. End-to-end LARP_NEO_HEAP_COALESCE=1 through written() + take_for_send():
+  const gpu::neo::NeoCalls saved_neo = gpu::neo::neo_calls();
+  gpu::neo::NeoCalls neo_on;
+  neo_on.var = [](std::string_view name) -> std::optional<std::string> {
+    if (name == "LARP_NEO_HEAP_COALESCE") return std::string("1");
+    return std::nullopt;
+  };
+  neo_on.say = [](Level, std::string_view, std::string_view) {};
+  gpu::neo::set_neo_calls(neo_on);
+
+  const hf::HeapfeedHooks before = hf::heapfeed_hooks();
+  const st::StagingHooks staging_before = st::staging_hooks();
+  hd::reset();
+  free_blocks();
+  g_finished = 0;
+  g_no_memory = false;
+  st::set_staging_hooks(plain_staging());
+  hf::set_heapfeed_hooks(plain_feed());
+  hf::hooked();
+
+  std::vector<u8> title(4096, 0x5A);
+  const usize start = reinterpret_cast<usize>(title.data());
+  REQUIRE(hf::fill(std::make_shared<const int>(1), start, title.size(), nullptr));
+  REQUIRE(hf::take_for_send(1).has_value());
+
+  // Register cards_own [2048, 2560) so gap bridging is active outside [2048, 2560) and blocked across it:
+  const std::pair<usize, usize> own_ranges[] = {{start + 2048, start + 2560}};
+  hf::cards_own(own_ranges);
+
+  std::memset(title.data() + 0, 0x11, 64);
+  hf::written(start + 0, 64, hf::Event::Material);
+  std::memset(title.data() + 128, 0x22, 64);  // 64 B gap <= 512, outside cards_own -> bridged into 1 copy [0..192)!
+  hf::written(start + 128, 64, hf::Event::Material);
+  std::memset(title.data() + 2600, 0x33, 64);  // separated by cards_own -> 2nd copy [2600..2664)!
+  hf::written(start + 2600, 64, hf::Event::Material);
+
+  CHECK(hf::queued());
+  const auto drained = hf::take_for_send(2);
+  REQUIRE(drained.has_value());
+  REQUIRE(drained->first.size() == 2);
+  CHECK(drained->first[0].at == 0 && drained->first[0].len == 192);
+  CHECK(drained->first[1].at == 2600 && drained->first[1].len == 64);
+  CHECK(!hf::queued());
+
+  hd::reset();
+  free_blocks();
+  hf::set_heapfeed_hooks(before);
+  st::set_staging_hooks(staging_before);
+  gpu::neo::set_neo_calls(saved_neo);
 }
