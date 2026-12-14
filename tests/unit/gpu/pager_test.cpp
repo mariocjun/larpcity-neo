@@ -1413,3 +1413,117 @@ TEST(gpu_pager_park_abba_4thread_saturated_refusal_benchmark) {
   CHECK(s_lratio.median >= 10.0);
   CHECK(total_b_refusals > 0 && total_b_fast * 100 >= total_b_refusals * 95);
 }
+
+static_assert(pd::is_non_parking_thread_name("title-main"));
+static_assert(pd::is_non_parking_thread_name("Title-Main"));
+static_assert(pd::is_non_parking_thread_name("render"));
+static_assert(pd::is_non_parking_thread_name("RenderThread"));
+static_assert(pd::is_non_parking_thread_name("larp apu"));
+static_assert(pd::is_non_parking_thread_name("gameinput: poll"));
+static_assert(pd::is_non_parking_thread_name("xasync: worker"));
+static_assert(pd::is_non_parking_thread_name("dstorage-worker"));
+static_assert(!pd::is_non_parking_thread_name(""));
+static_assert(!pd::is_non_parking_thread_name("StreamingWorker0"));
+
+TEST(gpu_pager_fastfail_switch_skips_locks_without_parking) {
+  _putenv_s("LARP_NEO_PAGER_PARK", "0");
+  _putenv_s("LARP_NEO_PAGER_FASTFAIL", " 1 ");
+  pd::reset();
+
+  Arena a(4, 4 * kPage);
+  REQUIRE(a.base != 0);
+  CHECK(pd::fastfail_enabled());
+  CHECK(!pd::park_enabled());
+
+  Map full(1, 0, {4 * kPage});
+  REQUIRE(pg::alloc_map(full.bytes));
+  const int locks_saturated = g_title.locks;
+
+  Map ask(1, 0, {kPage});
+  const auto t0 = std::chrono::steady_clock::now();
+  for (u32 i = 0; i < 20'000; ++i) {
+    CHECK(!pg::alloc_map(ask.bytes));
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  const pd::ParkStats stats = pd::park_stats();
+  CHECK(stats.fast_refusals == 20'000);
+  CHECK(stats.park_waits == 0 && stats.park_wakes == 0);
+  CHECK(g_title.locks == locks_saturated);
+  CHECK(elapsed_ms < 200);
+
+  pg::free_map(full.bytes);
+  CHECK(pd::breaches() == 0);
+  _putenv_s("LARP_NEO_PAGER_FASTFAIL", "");
+  _putenv_s("LARP_NEO_PAGER_PARK", "");
+  pd::reset();
+}
+
+TEST(gpu_pager_park_runtime_thread_filter_and_stagnant_burst_cap) {
+  // 1) runtime_caller_may_park() rejects title-main, render, host threads, and
+  //    threads marked via mark_non_parking_thread(), while allowing unnamed
+  //    background streaming worker threads.
+  {
+    std::atomic<bool> main_ok{true};
+    std::thread t_main([&] {
+      (void)::SetThreadDescription(::GetCurrentThread(), L"title-main");
+      main_ok.store(pg::runtime_caller_may_park(), std::memory_order_release);
+    });
+    t_main.join();
+    CHECK(!main_ok.load(std::memory_order_acquire));
+
+    std::atomic<bool> unnamed_before{false};
+    std::atomic<bool> unnamed_after_mark{true};
+    std::thread t_worker([&] {
+      unnamed_before.store(pg::runtime_caller_may_park(), std::memory_order_release);
+      pg::mark_non_parking_thread();
+      unnamed_after_mark.store(pg::runtime_caller_may_park(), std::memory_order_release);
+    });
+    t_worker.join();
+    CHECK(unnamed_before.load(std::memory_order_acquire));
+    CHECK(!unnamed_after_mark.load(std::memory_order_acquire));
+  }
+
+  // 2) Saturated burst of 1,722 consecutive refused requests with zero free_map
+  //    progress must cap stagnant WaitOnAddress timeouts to <= 2 per 16 ms window
+  //    (finishing in tens of ms instead of 3,444 ms), then re-arm once free_map
+  //    advances g_free_epoch.
+  ScopedParkEnv env("1");
+  Arena a(4, 4 * kPage);
+  REQUIRE(a.base != 0);
+
+  Map pin1(1, 0, {2 * kPage});
+  Map pin2(1, 0, {2 * kPage});
+  REQUIRE(pg::alloc_map(pin1.bytes) && pg::alloc_map(pin2.bytes));
+  const int locks_saturated = g_title.locks;
+
+  Map ask(1, 0, {kPage});
+  constexpr u32 kBurst = 1722;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (u32 i = 0; i < kBurst; ++i) {
+    CHECK(!pg::alloc_map(ask.bytes));
+  }
+  const auto burst_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  const pd::ParkStats st_burst = pd::park_stats();
+  CHECK(st_burst.fast_refusals == kBurst);
+  CHECK(st_burst.park_waits >= pd::kMaxStagnantTimeoutsPerWindow);
+  CHECK(st_burst.park_waits <= pd::kMaxStagnantTimeoutsPerWindow * 2);
+  CHECK(st_burst.stagnant_skips >= kBurst - st_burst.park_waits);
+  CHECK(g_title.locks == locks_saturated);
+  // Without the stagnant-epoch cap, 1,722 * 2 ms sleeps would freeze for ~3,444 ms.
+  CHECK(burst_ms < 250);
+
+  // Releasing one chunk advances g_free_epoch and immediately re-arms parking
+  // for a larger 3-page request that still exceeds remaining headroom.
+  pg::free_map(pin2.bytes);
+  Map ask_large(1, 0, {3 * kPage});
+  CHECK(!pg::alloc_map(ask_large.bytes));
+  const pd::ParkStats st_after = pd::park_stats();
+  CHECK(st_after.park_waits == st_burst.park_waits + 1);
+
+  pg::free_map(pin1.bytes);
+  CHECK(pd::breaches() == 0);
+}

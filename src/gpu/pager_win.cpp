@@ -50,10 +50,13 @@ std::atomic<u64> g_breaches{0};
 // Bytes of the arena committed now.
 std::atomic<u64> g_committed{0};
 
-// LARP_NEO_PAGER_PARK switch and lock-free admission / futex parking state.
+// LARP_NEO_PAGER_PARK / LARP_NEO_PAGER_FASTFAIL switches and lock-free admission / futex parking state.
 neo::Switch g_park_switch{0};
+neo::Switch g_fastfail_switch{0};
 std::atomic<u8> g_park_said{0};
+std::atomic<u8> g_fastfail_said{0};
 std::mutex g_park_switch_mu;
+thread_local u8 t_non_parking_thread = 0;
 
 alignas(64) std::atomic<bool> g_arena_opened{false};
 std::atomic<u64> g_free_bytes{0};
@@ -67,11 +70,19 @@ std::atomic<u64> g_fast_refusals{0};
 std::atomic<u64> g_park_waits{0};
 std::atomic<u64> g_park_wakes{0};
 std::atomic<u64> g_wake_broadcasts{0};
+std::atomic<u64> g_stagnant_skips{0};
 std::atomic<u32> g_park_timeout_ms{kParkTimeoutMs};
+std::atomic<u32> g_stagnant_epoch{0};
+std::atomic<u32> g_stagnant_timeouts{0};
+std::atomic<u64> g_stagnant_window_ns{0};
 
 constexpr u8 kFailRoom = 0;
 constexpr u8 kFailBudget = 1;
 constexpr u8 kFailSlotBudget = 2;
+
+[[nodiscard]] u64 now_steady_ns() noexcept {
+  return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch()).count());
+}
 
 [[nodiscard]] bool read_park_switch() {
   if (const u8 v = g_park_switch.load(std::memory_order_acquire); v != 0) return v == 2;
@@ -90,9 +101,64 @@ constexpr u8 kFailSlotBudget = 2;
   return on;
 }
 
+[[nodiscard]] bool read_fastfail_only_switch() {
+  if (const u8 v = g_fastfail_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::lock_guard lock(g_park_switch_mu);
+  if (const u8 v = g_fastfail_switch.load(std::memory_order_acquire); v != 0) return v == 2;
+  const std::optional<std::string> raw = neo::var("LARP_NEO_PAGER_FASTFAIL");
+  const bool on = neo::asked_on(raw ? std::optional<std::string_view>(*raw) : std::nullopt);
+  const u8 state = on ? 2 : 1;
+  if (raw.has_value() && !raw->empty() &&
+      (g_fastfail_said.exchange(state, std::memory_order_acq_rel) != state || neo::neo_calls().say != nullptr)) {
+    neo::say(Level::Info, "larp_gpu::neo",
+             std::format("neo: lock-free pager fast-fail admission without thread parking "
+                         "(LARP_NEO_PAGER_FASTFAIL, off unless 1) on={}",
+                         on));
+  }
+  g_fastfail_switch.store(state, std::memory_order_release);
+  return on;
+}
+
+[[nodiscard]] bool fast_admission_enabled() {
+  const bool park = read_park_switch();
+  const bool fastfail = read_fastfail_only_switch();
+  return park || fastfail;
+}
+
 [[nodiscard]] bool caller_may_park() noexcept {
+  if (!read_park_switch()) return false;
   const auto fn = g_hooks.may_park;
   return fn == nullptr || fn();
+}
+
+[[nodiscard]] bool park_budget_allows(u32 seen) noexcept {
+  if (g_stagnant_epoch.load(std::memory_order_acquire) != seen) return true;
+  if (g_stagnant_timeouts.load(std::memory_order_acquire) < kMaxStagnantTimeoutsPerWindow) return true;
+  const u64 now = now_steady_ns();
+  u64 win = g_stagnant_window_ns.load(std::memory_order_acquire);
+  if (now >= win && now - win >= kStagnantWindowNs) {
+    if (g_stagnant_window_ns.compare_exchange_strong(win, now, std::memory_order_acq_rel)) {
+      g_stagnant_timeouts.store(0, std::memory_order_release);
+      return true;
+    }
+    return g_stagnant_timeouts.load(std::memory_order_acquire) < kMaxStagnantTimeoutsPerWindow;
+  }
+  g_stagnant_skips.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
+void note_park_return(u32 seen, u32 post_epoch) noexcept {
+  if (post_epoch != seen) {
+    g_park_wakes.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  const u32 prev_epoch = g_stagnant_epoch.exchange(seen, std::memory_order_acq_rel);
+  if (prev_epoch != seen) {
+    g_stagnant_window_ns.store(now_steady_ns(), std::memory_order_release);
+    g_stagnant_timeouts.store(1, std::memory_order_release);
+  } else if (g_stagnant_timeouts.fetch_add(1, std::memory_order_acq_rel) == 0) {
+    g_stagnant_window_ns.store(now_steady_ns(), std::memory_order_release);
+  }
 }
 
 u32 bump_free_epoch() noexcept {
@@ -120,14 +186,14 @@ void wake_parked_waiters() noexcept {
 }
 
 void park_on_epoch(u32 seen) noexcept {
+  if (!park_budget_allows(seen)) return;
   g_park_waiters.fetch_add(1, std::memory_order_seq_cst);
   if (g_free_epoch.load(std::memory_order_seq_cst) == seen) {
     g_park_waits.fetch_add(1, std::memory_order_relaxed);
     const u32 timeout_ms = g_park_timeout_ms.load(std::memory_order_relaxed);
     (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), timeout_ms);
-    if (g_free_epoch.load(std::memory_order_acquire) != seen) {
-      g_park_wakes.fetch_add(1, std::memory_order_relaxed);
-    }
+    const u32 post_epoch = g_free_epoch.load(std::memory_order_acquire);
+    note_park_return(seen, post_epoch);
   }
   g_park_waiters.fetch_sub(1, std::memory_order_seq_cst);
 }
@@ -652,7 +718,7 @@ void lower_budget() {
   }
   write64(t.budget, asked);
   g_budget_from.store(from, std::memory_order_relaxed);
-  if (read_park_switch()) (void)bump_free_epoch();
+  if (fast_admission_enabled()) (void)bump_free_epoch();
   const auto mb = [&](usize k) {
     std::string out;
     for (usize i = 0; i < kCategories; ++i) {
@@ -894,6 +960,7 @@ u64 breaches() noexcept { return g_breaches.load(std::memory_order_relaxed); }
 u64 committed_bytes() noexcept { return g_committed.load(std::memory_order_relaxed); }
 
 bool park_enabled() { return read_park_switch(); }
+bool fastfail_enabled() { return fast_admission_enabled(); }
 u64 free_bytes_mirror() noexcept { return g_free_bytes.load(std::memory_order_acquire); }
 u32 free_epoch() noexcept { return g_free_epoch.load(std::memory_order_acquire); }
 u32 fail_epoch(usize cls) noexcept {
@@ -906,9 +973,15 @@ ParkStats park_stats() noexcept {
       .park_waits = g_park_waits.load(std::memory_order_relaxed),
       .park_wakes = g_park_wakes.load(std::memory_order_relaxed),
       .wake_broadcasts = g_wake_broadcasts.load(std::memory_order_relaxed),
+      .stagnant_skips = g_stagnant_skips.load(std::memory_order_relaxed),
   };
 }
-void set_park_timeout_ms_for_tests(u32 ms) noexcept { g_park_timeout_ms.store(ms, std::memory_order_relaxed); }
+void set_park_timeout_ms_for_tests(u32 ms) noexcept {
+  g_park_timeout_ms.store(ms, std::memory_order_relaxed);
+  g_stagnant_epoch.store(0, std::memory_order_release);
+  g_stagnant_timeouts.store(0, std::memory_order_release);
+  g_stagnant_window_ns.store(0, std::memory_order_release);
+}
 
 void reset() {
   {
@@ -932,6 +1005,8 @@ void reset() {
   g_breaches.store(0, std::memory_order_relaxed);
   g_committed.store(0, std::memory_order_relaxed);
   g_park_switch.store(0, std::memory_order_release);
+  g_fastfail_switch.store(0, std::memory_order_release);
+  t_non_parking_thread = 0;
   g_arena_opened.store(false, std::memory_order_release);
   g_free_bytes.store(0, std::memory_order_release);
   g_budget_free_bytes.store(0, std::memory_order_release);
@@ -944,7 +1019,11 @@ void reset() {
   g_park_waits.store(0, std::memory_order_relaxed);
   g_park_wakes.store(0, std::memory_order_relaxed);
   g_wake_broadcasts.store(0, std::memory_order_relaxed);
+  g_stagnant_skips.store(0, std::memory_order_relaxed);
   g_park_timeout_ms.store(kParkTimeoutMs, std::memory_order_relaxed);
+  g_stagnant_epoch.store(0, std::memory_order_release);
+  g_stagnant_timeouts.store(0, std::memory_order_release);
+  g_stagnant_window_ns.store(0, std::memory_order_release);
   if (g_park_waiters.load(std::memory_order_acquire) > 0) {
     (void)bump_free_epoch();
     wake_parked_waiters();
@@ -957,6 +1036,26 @@ void reset() {
 
 void set_pager_hooks(const PagerHooks& hooks) noexcept { g_hooks = hooks; }
 const PagerHooks& pager_hooks() noexcept { return g_hooks; }
+
+void mark_non_parking_thread() noexcept { t_non_parking_thread = 1; }
+
+bool runtime_caller_may_park() noexcept {
+  if (t_non_parking_thread != 0) return false;
+  PWSTR wide = nullptr;
+  if (SUCCEEDED(::GetThreadDescription(::GetCurrentThread(), &wide)) && wide != nullptr) {
+    char buf[64]{};
+    usize len = 0;
+    for (const wchar_t* c = wide; *c != 0 && len < sizeof(buf); ++c) {
+      buf[len++] = (*c >= 0x20 && *c < 0x7f) ? static_cast<char>(*c) : '?';
+    }
+    ::LocalFree(wide);
+    if (len > 0 && detail::is_non_parking_thread_name(std::string_view(buf, len))) {
+      t_non_parking_thread = 1;
+      return false;
+    }
+  }
+  return true;
+}
 
 bool meets_window(u64 at, u64 len) noexcept {
   const u64 base = g_arena[0].load(std::memory_order_relaxed), size = g_reserved.load(std::memory_order_relaxed);
@@ -981,7 +1080,7 @@ void install(const Title& where, bool (*in_flight)(usize, usize), std::optional<
 }
 
 void open(usize base, usize len) {
-  (void)read_park_switch();
+  (void)fast_admission_enabled();
   const u32 pages = static_cast<u32>(len / kPage);
   g_reserved.store(len, std::memory_order_relaxed);
   g_arena[0].store(base, std::memory_order_relaxed);
@@ -1020,7 +1119,7 @@ void not_reserved(usize len) {
 }
 
 bool alloc_map(u8* map) {
-  if (!read_park_switch()) {
+  if (!fast_admission_enabled()) {
     const Locked t;
     const usize virtuals = map[0], physicals = map[1];
     const usize count = virtuals + physicals;
@@ -1094,12 +1193,13 @@ bool alloc_map(u8* map) {
       u32 seen = g_free_epoch.load(std::memory_order_acquire);
       const FastFailVerdict initial = classify_fast_fail(map, virtuals, count, total, seen);
       if (initial.failed) {
-        if (!caller_may_park()) {
+        if (!caller_may_park() || !park_budget_allows(seen)) {
           note_fast_refusal(initial);
           return false;
         }
         for (u32 attempt = 0; attempt < 4; ++attempt) {
           if (live_budget() != g_known_budget.load(std::memory_order_acquire)) break;
+          if (attempt > 0 && !park_budget_allows(seen)) break;
           g_park_waiters.fetch_add(1, std::memory_order_seq_cst);
           const u32 recheck_epoch = g_free_epoch.load(std::memory_order_seq_cst);
           const FastFailVerdict recheck =
@@ -1111,9 +1211,7 @@ bool alloc_map(u8* map) {
             const u32 timeout_ms = g_park_timeout_ms.load(std::memory_order_relaxed);
             (void)::WaitOnAddress(&g_free_epoch, &seen, sizeof(seen), timeout_ms);
             const u32 post_epoch = g_free_epoch.load(std::memory_order_acquire);
-            if (post_epoch != seen) {
-              g_park_wakes.fetch_add(1, std::memory_order_relaxed);
-            }
+            note_park_return(seen, post_epoch);
             g_park_waiters.fetch_sub(1, std::memory_order_seq_cst);
             seen = post_epoch;
             break;
@@ -1233,7 +1331,7 @@ bool alloc_map(u8* map) {
 }
 
 void free_map(u8* map) {
-  const bool park = read_park_switch();
+  const bool fast = fast_admission_enabled();
   bool should_wake = false;
   {
     const Locked t;
@@ -1276,7 +1374,7 @@ void free_map(u8* map) {
       add(gpu ? kFreedGpu : kFreedCpu, 1);
       if (gpu) texevents::unmapped(at, static_cast<usize>(bytes));
     }
-    if (park) {
+    if (fast) {
       const u64 used_now = t.used();
       const u64 budget_now = t.budget();
       if (budget_now > 0) {
@@ -1298,7 +1396,7 @@ void free_map(u8* map) {
 
 void line(f64 frames) {
   if (g_arena[1].load(std::memory_order_relaxed) == 0) return;
-  if (read_park_switch()) {
+  if (fast_admission_enabled()) {
     (void)bump_free_epoch();
     wake_parked_waiters();
   }

@@ -188,7 +188,10 @@ void fill_switch_hooks() {
   tex.host_started = [] { return host::started(); };
   tex.host_upload_buffer = &upload_buffer_upload;
   tex.host_name = [](ID3D12Resource* object, const char* what) { name_object(object, what); };
-  tex.host_frame_thread = [] { host::frame_thread(); };
+  tex.host_frame_thread = [] {
+    pager::mark_non_parking_thread();
+    host::frame_thread();
+  };
   texevents::set_texevents_hooks(tex);
 
   // descriptor/host.rs: log_video_memory (380, 393), card_mapped_buffer / upload_buffer(Pool::Bind) (496, 499),
@@ -294,6 +297,7 @@ void fill_switch_hooks() {
     host::Host* h = host::host();
     return h != nullptr ? host::adapter_memory(h->adapter) : 0;
   };
+  pa.may_park = &pager::runtime_caller_may_park;
   pager::set_pager_hooks(pa);
 
   // hudless.rs 220: host::swap_format.
@@ -326,10 +330,14 @@ void fill_switch_hooks() {
   // texture, resource::host_copy of each plane over it, host.present(&texture, &over, frame).
   queue::QueueHooks qu = queue::queue_hooks();
   qu.host = [] { return host::host() != nullptr; };
-  qu.host_frame_thread = [] { host::frame_thread(); };
+  qu.host_frame_thread = [] {
+    pager::mark_non_parking_thread();
+    host::frame_thread();
+  };
   qu.resource_host_side = [](queue::This resource) { return opaque(resource::host_side(resource).host); };
   qu.resource_host_copy = [](queue::This resource) { return opaque(resource::host_copy(resource)); };
   qu.host_present = [](const queue::HostTexture& shown, std::span<const queue::HostTexture> over, u64 frame) {
+    pager::mark_non_parking_thread();
     host::Host* h = host::host();
     if (h == nullptr || shown == nullptr) return;
     std::vector<std::shared_ptr<resource::HostTexture>> planes;
@@ -342,7 +350,10 @@ void fill_switch_hooks() {
 
   // shadow.rs 899: host::frame_thread on each kept thread.
   shadow::WideHooks wide = shadow::wide_hooks();
-  wide.frame_thread = [] { host::frame_thread(); };
+  wide.frame_thread = [] {
+    pager::mark_non_parking_thread();
+    host::frame_thread();
+  };
   shadow::set_wide_hooks(wide);
 
   // host.rs's std::process::exit and crate::frame::current (host_adapter.cpp's fallbacks, said here).

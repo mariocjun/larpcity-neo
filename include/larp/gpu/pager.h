@@ -121,12 +121,17 @@ struct PagerHooks {
   // and the bytes of them on pages that hold nothing else (the frame line).
   void (*texevents_placed_in)(u64 base, u64 len, u64* textures, u64* bytes, u64* pages) = nullptr;
   // Whether the calling thread may park briefly on a refused allocation
-  // (null: true; render, recording and mixer threads return false and never
-  // sleep).
+  // (null: true; title-main, render, recording and host threads return false
+  // and never sleep).
   bool (*may_park)() noexcept = nullptr;
 };
 void set_pager_hooks(const PagerHooks& hooks) noexcept;
 [[nodiscard]] const PagerHooks& pager_hooks() noexcept;
+
+// Marks the calling thread as frame-critical so runtime_caller_may_park()
+// returns false and never blocks it in WaitOnAddress.
+void mark_non_parking_thread() noexcept;
+[[nodiscard]] bool runtime_caller_may_park() noexcept;
 
 // Fills the hooks of the modules that call into this one: ResourceHooks' and
 // MipsHooks' pager_in_arena. (The module's own install(title, ...) is the
@@ -287,10 +292,49 @@ inline constexpr usize kBlocksCpu = 0, kBlocksGpu = 1, kSlotsCpu = 2, kSlotsGpu 
 // As before install and open (tests).
 void reset();
 
-// Lock-free fast-fail admission, 85%/75% starve watermark hysteresis, and
-// bounded 2 ms WaitOnAddress parking (LARP_NEO_PAGER_PARK=1).
+// Lock-free fast-fail admission (LARP_NEO_PAGER_FASTFAIL=1 or
+// LARP_NEO_PAGER_PARK=1), 85%/75% starve watermark hysteresis, and bounded
+// WaitOnAddress parking with a stagnant-epoch frame cap (LARP_NEO_PAGER_PARK=1).
 inline constexpr usize kSizeClasses = 32 + kMaxOrder + 1;
 inline constexpr u32 kParkTimeoutMs = 2;
+inline constexpr u32 kMaxStagnantTimeoutsPerWindow = 2;
+inline constexpr u64 kStagnantWindowNs = 16'000'000;
+
+[[nodiscard]] constexpr bool ascii_ieq_prefix(std::string_view text, std::string_view pat) noexcept {
+  if (text.size() < pat.size()) return false;
+  for (usize i = 0; i < pat.size(); ++i) {
+    char c = text[i];
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    if (c != pat[i]) return false;
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr bool ascii_icontains(std::string_view text, std::string_view pat) noexcept {
+  if (pat.empty()) return true;
+  if (text.size() < pat.size()) return false;
+  for (usize i = 0; i + pat.size() <= text.size(); ++i) {
+    if (ascii_ieq_prefix(text.substr(i), pat)) return true;
+  }
+  return false;
+}
+
+// Frame-critical title and host threads that must fast-fail in 0 ms and never
+// enter WaitOnAddress under LARP_NEO_PAGER_PARK=1.
+[[nodiscard]] constexpr bool is_non_parking_thread_name(std::string_view name) noexcept {
+  while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.remove_prefix(1);
+  while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
+  if (name.empty()) return false;
+  if (name.size() == 10 && ascii_ieq_prefix(name, "title-main")) return true;
+  if (ascii_ieq_prefix(name, "larp") || ascii_ieq_prefix(name, "gameinput") || ascii_ieq_prefix(name, "xasync") ||
+      ascii_ieq_prefix(name, "dstorage") || ascii_ieq_prefix(name, "subrender") || ascii_ieq_prefix(name, "preload") ||
+      ascii_ieq_prefix(name, "compile") || ascii_ieq_prefix(name, "sdl"))
+    return true;
+  if (ascii_icontains(name, "render") || ascii_icontains(name, "present") || ascii_icontains(name, "audio") ||
+      ascii_icontains(name, "mixer"))
+    return true;
+  return false;
+}
 
 // 85% / 75% starve watermark thresholds for `budget` bytes, overflow-safe
 // across the full u64 range.
@@ -319,9 +363,11 @@ struct ParkStats {
   u64 park_waits = 0;
   u64 park_wakes = 0;
   u64 wake_broadcasts = 0;
+  u64 stagnant_skips = 0;
 };
 
 [[nodiscard]] bool park_enabled();
+[[nodiscard]] bool fastfail_enabled();
 [[nodiscard]] u64 free_bytes_mirror() noexcept;
 [[nodiscard]] u32 free_epoch() noexcept;
 [[nodiscard]] u32 fail_epoch(usize cls) noexcept;
