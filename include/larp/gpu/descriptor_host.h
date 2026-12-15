@@ -716,7 +716,7 @@ class HostHeap {
   void unmake(u32 index) const;
   void remember_dynamic(u32 index, u8 kind) const noexcept;
   [[nodiscard]] std::mutex& made_lock(u32 index) const noexcept;
-  void note_buffer(u32 index, const View* view) const;
+  void note_buffer(u32 index, const View* view, bool mark_changed = true) const;
   [[nodiscard]] bool held_by_lists(u32 index) const noexcept { return index >= count_; }
   void keep(u32 index, Kept resource) const;
   void keep_shown(u32 index, ID3D12Resource* resource) const;

@@ -241,3 +241,29 @@ TEST(gpu_host_defer_clear_keeps_capacity_up_to_keep_bytes) {
   }
   restore();
 }
+
+TEST(gpu_host_defer_hold_copies_batches_and_deduplicates) {
+  install();
+  const auto owner = std::make_shared<int>(0);
+  const auto a = copy_at(owner, 0x4000);
+  const auto b = copy_at(owner, 0x4040);
+  const auto c = copy_at(owner, 0x4080);
+  const std::shared_ptr<sh::Shadow> empty;
+  const std::array<const std::shared_ptr<sh::Shadow>*, 6> batch{&a, nullptr, &b, &empty, &a, &c};
+  ls::HostList l;
+  l.hold_copies(batch);
+  {
+    std::lock_guard lock(l.deferred_mu);
+    CK(l.deferred.copies_held.size() == 3u);
+    CK(l.deferred.copies_held.contains(reinterpret_cast<usize>(a.get())));
+    CK(l.deferred.copies_held.contains(reinterpret_cast<usize>(b.get())));
+    CK(l.deferred.copies_held.contains(reinterpret_cast<usize>(c.get())));
+  }
+  CK(owner.use_count() == 4 + 3);
+  CK(l.holds_copy_lately(a.get()) && l.holds_copy_lately(b.get()) && l.holds_copy_lately(c.get()));
+  CK(!l.hold_copy(a) && !l.hold_copy(b) && !l.hold_copy(c));
+  l.release();
+  CK(owner.use_count() == 4);
+  CK(l.deferred_empty());
+  restore();
+}

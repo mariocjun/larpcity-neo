@@ -20,6 +20,7 @@
 #include "larp/core/log.h"
 #include "larp/gpu/formats.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/resource.h"
 
 namespace larp::gpu::descriptor {
@@ -1041,7 +1042,8 @@ void forget(usize resource) {
     // The view's other resource (a counter) keeps a stale entry, which
     // `forget` of that resource skips.
     views.free.push_back(i);
-    if (t.ended.size() == kEndedLog) t.ended.pop_front();
+    const usize cap = neo::fast_heap_pass_enabled() ? kEndedLog * 4 : kEndedLog;
+    while (t.ended.size() >= cap) t.ended.pop_front();
     // (The count is given under the log's lock: the log's are in order.)
     t.ended.emplace_back(g_ended_count.fetch_add(1, std::memory_order_seq_cst) + 1, i);
     // Under the lock: a staged view made of the entry after this asks for

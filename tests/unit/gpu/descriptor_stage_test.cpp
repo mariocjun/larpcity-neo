@@ -17,6 +17,7 @@
 #include "check.h"
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/frame.h"
+#include "larp/gpu/neo.h"
 
 using namespace larp;
 namespace ds = larp::gpu::descriptor;
@@ -620,4 +621,30 @@ TEST(gpu_stage_a_staged_view_on_the_host) {
   st::set_stage_hooks({});
   dh::set_host_hooks({});
   ds::detail::reset();
+}
+
+TEST(gpu_stage_fast_heap_pass_enlarges_change_log) {
+  const auto saved = larp::gpu::neo::neo_calls();
+  struct Restore {
+    larp::gpu::neo::NeoCalls calls;
+    ~Restore() {
+      larp::gpu::neo::set_neo_calls(calls);
+      larp::gpu::neo::detail::reset_fast_heap_pass();
+      // Trim back to the default kLog cap for any later test.
+      st::changed(0xD000, 0xD001);
+    }
+  } restore{saved};
+  larp::gpu::neo::set_neo_calls(larp::gpu::neo::NeoCalls{
+      [](std::string_view name) -> std::optional<std::string> {
+        if (name == "LARP_NEO_FAST_HEAP_PASS") return std::string("1");
+        return std::nullopt;
+      },
+      [](Level, std::string_view, std::string_view) {}});
+  larp::gpu::neo::detail::reset_fast_heap_pass();
+  const u64 before = st::seq();
+  constexpr usize kCount = st::kLog + 256;
+  for (usize i = 0; i < kCount; ++i) st::changed(0x100000 + u64{i} * 16, 0x100008 + u64{i} * 16);
+  const auto kept = st::changes_in(before, st::seq());
+  RQ(kept.has_value());
+  CK(kept->size() == kCount);
 }

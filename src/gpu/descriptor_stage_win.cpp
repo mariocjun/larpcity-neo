@@ -16,6 +16,7 @@
 #include "larp/core/containers/flat_map.h"
 #include "larp/core/log.h"
 #include "larp/gpu/frame.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/resource.h"
 
 namespace larp::gpu::descriptor::stage {
@@ -1174,7 +1175,8 @@ void changed(u64 start, u64 end) {
     // Under the lock: the log's counts are in order. (After the change
     // itself: a making that began after this count saw the change.)
     const u64 seq = g_seq.fetch_add(1) + 1;
-    if (g_changes.size() == kLog) g_changes.pop_front();
+    const usize cap = neo::fast_heap_pass_enabled() ? kLog * 16 : kLog;
+    while (g_changes.size() >= cap) g_changes.pop_front();
     g_changes.push_back({seq, start, end});
   }
   // The kept views whose range it meets: their entries answer no more.

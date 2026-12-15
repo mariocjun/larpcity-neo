@@ -13,6 +13,7 @@
 #include "larp/gpu/host_list.h"
 #include "larp/gpu/host_report.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/perf_flags.h"
 #include "larp/gpu/shadow_copy.h"
 
@@ -72,6 +73,7 @@ struct HeapReal {
     if (const auto f = list::list_hooks_view().host_list_keep) f(list, reinterpret_cast<ID3D12Resource*>(buffer));
   }
   static bool fast() { return fast_heap_tables(); }
+  static bool fast_heap_pass() { return neo::fast_heap_pass_enabled(); }
   static u64 frame() { return frame::current(); }
   static const descriptor::Heap* heap(usize h) { return &descriptor::heap_of(reinterpret_cast<object::This>(h)); }
   static bool samplers(const descriptor::Heap* h) { return descriptor::samplers(*h); }
@@ -94,7 +96,8 @@ struct HeapReal {
   static std::vector<u32> buffer_slots(const Host& h) { return h.buffer_slots(); }
   static std::optional<u64> handle(const descriptor::Heap* h, u32 index) { return descriptor::handle_of(*h, index); }
   static std::optional<descriptor::View> mirror(const Host& h, u32 index, u64 handle) {
-    return h.mirror(index, handle, true);
+    return h.mirror_by(index, handle,
+                       fast_heap_pass() ? descriptor::host::By::HeapPass : descriptor::host::By::Draw);
   }
   static std::optional<std::string> device_removed() { return descriptor::host::device_removed(); }
   static std::optional<descriptor::View> view(u64 handle) { return descriptor::view(handle); }
@@ -113,7 +116,16 @@ struct HeapReal {
   }
   static std::optional<u32> entry_at(u64 handle) { return descriptor::entry_at(handle); }
   static bool unwatched(const ShadowRef& s) { return s->unwatched(); }
+  static bool only_held(const ShadowRef& s) { return s->only_held(); }
   static u64 copy_id(const ShadowRef& s) { return s->id; }
+  void hold_only_held(std::span<const ShadowRef* const> copies) const {
+    if (copies.empty() || list == nullptr) return;
+    list->hold_copies(copies);
+    for (const ShadowRef* entry : copies) {
+      const ShadowRef& s = *entry;
+      if (s->uploaded && s->uploaded->lock_open()) (void)list->note_open_use(s->uploaded);
+    }
+  }
   void refresh(const ShadowRef& s, u64 address, u64 len) const {
     shadow::Shadow::refresh(s, as_list(list), address, len, kAsk);
   }

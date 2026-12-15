@@ -147,9 +147,10 @@ namespace host {
 class HostHeap;
 // Who makes a title slot's host slot.
 enum class By : u8 {
-  Write,  // the title's write of the slot's record, on the thread that writes
-  Draw,   // a draw that reads the slot through a table, or a pass for one
-  Drain,  // a submission's drain, after the fills it sends ahead of its lists
+  Write,     // the title's write of the slot's record, on the thread that writes
+  Draw,      // a draw that reads the slot through a table, or a pass for one
+  Drain,     // a submission's drain, after the fills it sends ahead of its lists
+  HeapPass,  // draw::heap_buffers' pass, which already drains buffer_changes
 };
 }  // namespace host
 

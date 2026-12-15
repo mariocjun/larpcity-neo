@@ -1973,7 +1973,7 @@ void HostHeap::buffer_slot_freed(u32 index) const {
 // Records what title slot `index` now holds for shaders that pick buffers
 // from the heap: its element stride in the table, and whether it is a
 // buffer view at all.
-void HostHeap::note_buffer(u32 index, const View* v) const {
+void HostHeap::note_buffer(u32 index, const View* v, bool mark_changed) const {
   if (sampler_) return;
   // Counted: slots written with a placed texture view, and with a view of a
   // texture object.
@@ -2014,7 +2014,7 @@ void HostHeap::note_buffer(u32 index, const View* v) const {
     if (word != nullptr) word->fetch_and(~bit, std::memory_order_relaxed);
     was = buffers_.erase(index) != 0;
   }
-  if (was) {
+  if (was && mark_changed) {
     std::lock_guard changed_lock(changed_mu_);
     changed_.insert(index);
   }
@@ -2187,7 +2187,8 @@ std::optional<View> HostHeap::mirror_by(u32 index, u64 handle, By by) const {
 // by a hold, texevents::hold): any making of the record makes the slot, and
 // a record of no view makes it null.
 std::optional<View> HostHeap::make_from(u32 index, u64 handle, By by, bool again) const {
-  const bool for_draw = by == By::Draw;
+  const bool for_draw = by == By::Draw || by == By::HeapPass;
+  const bool mark_changed = by != By::HeapPass;
   const HostHooks& h = hooks();
   if (index >= count_) {
     // Diagnostic (NVIDIA heap cap): the highest title slot past the host
@@ -2233,11 +2234,11 @@ std::optional<View> HostHeap::make_from(u32 index, u64 handle, By by, bool again
       made.store(0, std::memory_order_relaxed);
       null_kind.store(sampler_ ? kNullKindOther : kNullKindDefaultSrv, std::memory_order_relaxed);
       make_null(index);
-      note_buffer(index, nullptr);
+      note_buffer(index, nullptr, mark_changed);
       not_shown();
     } else if (for_draw) {
       // Left for later and stale since: out of the sets and the stride table.
-      note_buffer(index, nullptr);
+      note_buffer(index, nullptr, mark_changed);
     } else {
       // (A slot made null meanwhile whose record names no view now: a hold
       // of it is over; the title's write ends it, not a bind.)
@@ -2281,7 +2282,7 @@ std::optional<View> HostHeap::make_from(u32 index, u64 handle, By by, bool again
     else
       not_shown();
   }
-  note_buffer(index, &*v);
+  note_buffer(index, &*v, mark_changed);
   // A view of a texture object that has no host copy yet waits for it, as
   // buffer views wait for a draw: the slot is made when the texture gets its
   // copy (make_waiting), or here when a draw reads the slot through a table.
