@@ -235,6 +235,18 @@ bool HostList::hold_copy(const std::shared_ptr<shadow::Shadow>& copy) const {
   return first;
 }
 
+void HostList::hold_copies(std::span<const std::shared_ptr<shadow::Shadow>* const> copies) const {
+  if (copies.empty()) return;
+  OwnerLock lock(deferred_mu);
+  deferred.copies_held.reserve(deferred.copies_held.size() + copies.size());
+  for (const std::shared_ptr<shadow::Shadow>* entry : copies) {
+    if (entry == nullptr || *entry == nullptr) continue;
+    const usize at = reinterpret_cast<usize>(entry->get());
+    deferred.copies_held.try_emplace(at, *entry);
+    held_lately[(at >> 6) % kHeldLately].store(at, std::memory_order_relaxed);
+  }
+}
+
 void HostList::keep(IUnknown* object) const {
   OwnerLock lock(deferred_mu);
   // Once per list: a pipeline and its root signature are named at every change of pipeline, and one hold keeps them.

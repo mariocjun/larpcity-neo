@@ -27,9 +27,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -241,32 +244,87 @@ template <class A, class St>
 
   // Per host copy, the span its picked views cover (Picks' own).
   const u32 views = picks.views;
-  std::vector<std::tuple<ShadowRef, u64, u64>> spans;
-  spans.reserve(picks.spans.size());
-  for (const auto& [key, span] : picks.spans) {
-    if (span.from.empty() || span.to.empty()) continue;
-    spans.emplace_back(span.shadow, span.from.begin()->first, span.to.rbegin()->first);
+  bool use_fast = false;
+  if constexpr (requires { a.fast_heap_pass(); }) use_fast = a.fast_heap_pass();
+  using SpanEntry = std::tuple<ShadowRef, u64, u64>;
+  std::shared_ptr<const std::vector<SpanEntry>> cached_snapshot;
+  std::shared_ptr<const std::vector<SpanEntry>> old_cached;
+  std::vector<SpanEntry> local_spans;
+  const auto sort_spans = [&a](std::vector<SpanEntry>& list) {
+    std::ranges::sort(list, [&a](const auto& x, const auto& y) {
+      return std::tuple{a.copy_id(std::get<0>(x)), std::get<1>(x), std::get<2>(x)} <
+             std::tuple{a.copy_id(std::get<0>(y)), std::get<1>(y), std::get<2>(y)};
+    });
+  };
+  if (use_fast) {
+    if (picks.spans_dirty || !picks.cached_spans) {
+      auto built = std::make_shared<std::vector<SpanEntry>>();
+      built->reserve(picks.spans.size());
+      for (const auto& [key, span] : picks.spans) {
+        if (span.from.empty() || span.to.empty()) continue;
+        built->emplace_back(span.shadow, span.from.begin()->first, span.to.rbegin()->first);
+      }
+      sort_spans(*built);
+      old_cached = std::exchange(picks.cached_spans, std::move(built));
+      picks.spans_dirty = false;
+    }
+    cached_snapshot = picks.cached_spans;
+  } else {
+    old_cached = std::move(picks.cached_spans);
+    picks.spans_dirty = true;
+    local_spans.reserve(picks.spans.size());
+    for (const auto& [key, span] : picks.spans) {
+      if (span.from.empty() || span.to.empty()) continue;
+      local_spans.emplace_back(span.shadow, span.from.begin()->first, span.to.rbegin()->first);
+    }
   }
   kept.unlock();
+  old_cached.reset();
   // In the order of the copies' numbers (the Rust's is a HashMap's).
-  std::ranges::sort(spans, [&a](const auto& x, const auto& y) {
-    return std::tuple{a.copy_id(std::get<0>(x)), std::get<1>(x), std::get<2>(x)} <
-           std::tuple{a.copy_id(std::get<0>(y)), std::get<1>(y), std::get<2>(y)};
-  });
+  if (!use_fast) sort_spans(local_spans);
+  const std::vector<SpanEntry>& spans = use_fast ? *cached_snapshot : local_spans;
   // Memory that is not write-watched is copied whole by every refresh: at
   // most one whole refresh of such a copy a frame, by the copy's number (a
   // copy made where one let go was has never been refreshed).
-  {
-    const std::lock_guard whole_lock(s.whole_lock);
-    for (const auto& [shadow, from, to] : spans) {
-      if (a.unwatched(shadow)) {
-        const usize key = static_cast<usize>(a.copy_id(shadow));
-        constexpr u64 kEvery = 1;
-        if (const auto it = s.whole.find(key); it != s.whole.end() && frame < it->second + kEvery) continue;
-        s.whole[key] = frame;
-      }
-      a.refresh(shadow, from, to - from);
+  const auto refresh_one = [&](const ShadowRef& shadow, u64 from, u64 to) {
+    if (a.unwatched(shadow)) {
+      const usize key = static_cast<usize>(a.copy_id(shadow));
+      constexpr u64 kEvery = 1;
+      if (const auto it = s.whole.find(key); it != s.whole.end() && frame < it->second + kEvery) return;
+      s.whole[key] = frame;
     }
+    a.refresh(shadow, from, to - from);
+  };
+  bool batched = false;
+  if constexpr (requires(const ShadowRef& sr, std::span<const ShadowRef* const> batch) {
+                  { a.only_held(sr) } -> std::convertible_to<bool>;
+                  a.hold_only_held(batch);
+                }) {
+    if (use_fast) {
+      batched = true;
+      std::vector<const ShadowRef*> held_batch;
+      held_batch.reserve(spans.size());
+      std::vector<usize> refresh_indices;
+      for (usize i = 0; i < spans.size(); ++i) {
+        const ShadowRef& shadow = std::get<0>(spans[i]);
+        if (a.only_held(shadow))
+          held_batch.push_back(&shadow);
+        else
+          refresh_indices.push_back(i);
+      }
+      if (!held_batch.empty()) a.hold_only_held(held_batch);
+      if (!refresh_indices.empty()) {
+        const std::lock_guard whole_lock(s.whole_lock);
+        for (const usize i : refresh_indices) {
+          const auto& [shadow, from, to] = spans[i];
+          refresh_one(shadow, from, to);
+        }
+      }
+    }
+  }
+  if (!batched) {
+    const std::lock_guard whole_lock(s.whole_lock);
+    for (const auto& [shadow, from, to] : spans) refresh_one(shadow, from, to);
   }
   counters::heap_pass_views[0].fetch_add(slots.size(), std::memory_order_relaxed);
   counters::heap_pass_views[1].fetch_add(spans.size(), std::memory_order_relaxed);

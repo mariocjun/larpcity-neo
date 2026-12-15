@@ -17,6 +17,7 @@
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/device.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/neo.h"
 #include "larp/gpu/resource.h"
 
 using namespace larp;
@@ -940,4 +941,48 @@ TEST(gpu_descriptor_ownerless_entries_are_capped_and_a_dropped_heap_forgotten) {
   CK(g_calls == calls);
   ds::set_descriptor_hooks({});
   ds::set_host_side({});
+}
+
+TEST(gpu_descriptor_fast_heap_pass_enlarges_ended_log) {
+  ds::detail::reset();
+  const auto saved = larp::gpu::neo::neo_calls();
+  struct Restore {
+    larp::gpu::neo::NeoCalls calls;
+    ~Restore() {
+      larp::gpu::neo::set_neo_calls(calls);
+      larp::gpu::neo::detail::reset_fast_heap_pass();
+      ds::detail::reset();
+    }
+  } restore{saved};
+  constexpr usize kCount = (usize{1} << 14) + 64;
+  // Default (off): the ended log overflows past kEndedLog (16384).
+  larp::gpu::neo::set_neo_calls(larp::gpu::neo::NeoCalls{
+      [](std::string_view) -> std::optional<std::string> { return std::nullopt; },
+      [](Level, std::string_view, std::string_view) {}});
+  larp::gpu::neo::detail::reset_fast_heap_pass();
+  for (usize i = 0; i < kCount; ++i) {
+    const usize res = 0x100000 + i;
+    (void)ds::detail::entry_kept(ds::Shader{res, std::nullopt}, 0);
+    ds::forget(res);
+  }
+  CK(ds::ended_count() == kCount);
+  CK(!ds::ended_in(0, kCount).has_value());
+
+  // Opt-in (on): all kCount ended entries remain queryable without overflow.
+  ds::detail::reset();
+  larp::gpu::neo::set_neo_calls(larp::gpu::neo::NeoCalls{
+      [](std::string_view name) -> std::optional<std::string> {
+        if (name == "LARP_NEO_FAST_HEAP_PASS") return std::string("1");
+        return std::nullopt;
+      },
+      [](Level, std::string_view, std::string_view) {}});
+  larp::gpu::neo::detail::reset_fast_heap_pass();
+  for (usize i = 0; i < kCount; ++i) {
+    const usize res = 0x200000 + i;
+    (void)ds::detail::entry_kept(ds::Shader{res, std::nullopt}, 0);
+    ds::forget(res);
+  }
+  const auto kept = ds::ended_in(0, kCount);
+  RQ(kept.has_value());
+  CK(kept->size() == kCount);
 }

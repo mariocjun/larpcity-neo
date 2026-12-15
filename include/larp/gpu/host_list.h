@@ -278,6 +278,8 @@ struct HostList {
   [[nodiscard]] std::vector<std::shared_ptr<bufobj::Object>> take_open_uses() const;
   // Holds host copy `copy` until the reset, once: whether this was the list's first hold of it.
   bool hold_copy(const std::shared_ptr<shadow::Shadow>& copy) const;
+  // Holds each non-null copy in `copies` until the reset under one deferred_mu lock and one reserve.
+  void hold_copies(std::span<const std::shared_ptr<shadow::Shadow>* const> copies) const;
   [[nodiscard]] bool holds_copy_lately(const shadow::Shadow* copy) const noexcept {
     const usize at = reinterpret_cast<usize>(copy);
     return at != 0 && held_lately[(at >> 6) % kHeldLately].load(std::memory_order_relaxed) == at;

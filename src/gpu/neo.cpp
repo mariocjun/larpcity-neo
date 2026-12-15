@@ -14,6 +14,7 @@ constexpr std::string_view kModule = "larp_gpu::neo";
 NeoCalls g_calls;
 // Held while a switch is read and said, as OnceLock::get_or_init.
 std::mutex g_read_lock;
+Switch g_fast_heap_pass{0};
 
 bool same_ascii_case(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
@@ -99,5 +100,13 @@ bool opt_out(Switch& cell, std::string_view name, std::string_view label) {
     return on;
   });
 }
+
+bool fast_heap_pass_enabled() {
+  return opt_in(g_fast_heap_pass, "LARP_NEO_FAST_HEAP_PASS", "fast heap buffer pass");
+}
+
+namespace detail {
+void reset_fast_heap_pass() noexcept { g_fast_heap_pass.store(0, std::memory_order_release); }
+}  // namespace detail
 
 }  // namespace larp::gpu::neo

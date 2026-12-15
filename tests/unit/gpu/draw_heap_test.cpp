@@ -218,3 +218,195 @@ TEST(draw_heap_changed_slots_match_full_scan) {
   for (const auto& item : expected) (void)picks.take(item.first);
   CK(picks.pages.empty() && picks.by_watch.empty() && picks.slots.empty());
 }
+
+TEST(draw_heap_cached_spans_invalidates_only_on_boundary_change) {
+  struct FastFake : Fake {
+    bool enable_fast = true;
+    std::map<u32, std::tuple<int, u64, u64>> slot_views;
+    bool fast_heap_pass() const { return enable_fast; }
+    std::optional<dr::HeapWatched> buffer_copy_watched(u32 i) const {
+      const auto it = slot_views.find(i);
+      if (it == slot_views.end()) return std::nullopt;
+      const auto [which, from, len] = it->second;
+      dr::HeapWatched w;
+      w.watch = {from, from + len};
+      w.copy = std::tuple<dr::ShadowRef, u64, u64>{copies[static_cast<usize>(which)], from, len};
+      return w;
+    }
+    std::vector<u32> buffer_slots(const Host&) const {
+      std::vector<u32> out;
+      for (const auto& [slot, _] : slot_views) out.push_back(slot);
+      return out;
+    }
+  };
+  FastFake f;
+  f.slot_views = {{0, {0, 0x1000, 0x20}}, {1, {0, 0x1020, 0x20}}, {2, {0, 0x1040, 0x20}}, {3, {1, 0x2000, 0x10}}};
+  St st;
+  st.heaps = {1, 0};
+  dr::HeapPass pass;
+  const usize key = Fake::host_key(f.host_heap);
+  {
+    const std::lock_guard lock(dr::heap_picks_lock());
+    dr::heap_picks().erase(key);
+  }
+  const auto cached_ptr = [&]() -> const void* {
+    const std::lock_guard lock(dr::heap_picks_lock());
+    return dr::heap_picks().at(key).cached_spans.get();
+  };
+  const auto is_dirty = [&]() -> bool {
+    const std::lock_guard lock(dr::heap_picks_lock());
+    return dr::heap_picks().at(key).spans_dirty;
+  };
+  // Pass 1: initial build caches sorted spans and clears spans_dirty.
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  const void* const ptr1 = cached_ptr();
+  CK(ptr1 != nullptr && !is_dirty());
+  CK(f.refreshed.size() == 2u);
+  CK(f.refreshed[0] == std::tuple<int, u64, u64>{1, 0x1000, 0x60});
+  CK(f.refreshed[1] == std::tuple<int, u64, u64>{2, 0x2000, 0x10});
+
+  // Pass 2: interior slot 1 moves inside [0x1000, 0x1060); bounds stay unchanged
+  // so cached_spans is reused without rebuild.
+  f.id = 2;
+  f.used.clear();
+  f.frame_now = 2;
+  f.slot_views[1] = {0, 0x1010, 0x20};
+  f.written = {1};
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  CK(cached_ptr() == ptr1 && !is_dirty());
+
+  // Pass 3: adding duplicate boundary slot 4 on [0x1000, 0x1060) and later
+  // removing slot 0 leaves [min, max] unchanged and keeps the cached snapshot.
+  f.id = 3;
+  f.used.clear();
+  f.frame_now = 3;
+  f.slot_views[4] = {0, 0x1000, 0x60};
+  f.written = {4};
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  CK(cached_ptr() == ptr1 && !is_dirty());
+
+  f.id = 4;
+  f.used.clear();
+  f.frame_now = 4;
+  f.slot_views.erase(0);
+  f.written = {0};
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  CK(cached_ptr() == ptr1 && !is_dirty());
+
+  // Pass 5: expanding upper bound on slot 2 invalidates and rebuilds cache.
+  f.id = 5;
+  f.used.clear();
+  f.frame_now = 5;
+  f.slot_views[2] = {0, 0x1040, 0x80};
+  f.written = {2};
+  f.refreshed.clear();
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  const void* const ptr2 = cached_ptr();
+  CK(ptr2 != nullptr && ptr2 != ptr1 && !is_dirty());
+  CK(f.refreshed.size() == 2u && f.refreshed[0] == std::tuple<int, u64, u64>{1, 0x1000, 0xc0});
+
+  // Pass 6: removing copy 2's only slot invalidates and drops it from spans.
+  f.id = 6;
+  f.used.clear();
+  f.frame_now = 6;
+  f.slot_views.erase(3);
+  f.written = {3};
+  f.refreshed.clear();
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  CK(cached_ptr() != ptr2 && !is_dirty());
+  CK(f.refreshed.size() == 1u && std::get<0>(f.refreshed[0]) == 1);
+
+  {
+    const std::lock_guard lock(dr::heap_picks_lock());
+    dr::heap_picks().erase(key);
+  }
+}
+
+TEST(draw_heap_fast_pass_batches_only_held_and_skips_whole) {
+  struct BatchFake : Fake {
+    bool enable_fast = true;
+    std::array<sh::ShadowRef, 4> mix{
+        sh::Shadow::make(std::make_shared<u64>(1), nullptr, 0, 0x1000, 0x1000),  // 0: CPU watched
+        sh::Shadow::make(std::make_shared<u64>(2), nullptr, 0, 0x2000, 0x1000),  // 1: CPU unwatched
+        sh::Shadow::make(std::make_shared<u64>(3), nullptr, 0, 0x3000, 0x1000),  // 2: only_held + unwatched
+        sh::Shadow::make(std::make_shared<u64>(4), nullptr, 0, 0x4000, 0x1000),  // 3: only_held
+    };
+    std::vector<std::vector<u64>> batches;
+    BatchFake() {
+      count = 4;
+      mix[2]->owned_memory = true;
+      mix[3]->owned_memory = true;
+    }
+    bool fast_heap_pass() const { return enable_fast; }
+    std::optional<dr::HeapWatched> buffer_copy_watched(u32 i) const {
+      dr::HeapWatched w;
+      const u64 start = 0x1000 * u64{i + 1};
+      w.watch = {start, start + 0x20};
+      w.copy = std::tuple<dr::ShadowRef, u64, u64>{mix[i], start, 0x20};
+      return w;
+    }
+    bool unwatched(const dr::ShadowRef& s) const { return s == mix[1] || s == mix[2]; }
+    bool only_held(const dr::ShadowRef& s) const { return s->only_held(); }
+    u64 copy_id(const dr::ShadowRef& s) const {
+      for (u64 i = 0; i < mix.size(); ++i)
+        if (s == mix[i]) return i + 1;
+      return 0;
+    }
+    void hold_only_held(std::span<const dr::ShadowRef* const> list) {
+      std::vector<u64> ids;
+      ids.reserve(list.size());
+      for (const dr::ShadowRef* entry : list) ids.push_back(copy_id(*entry));
+      batches.push_back(std::move(ids));
+    }
+    void refresh(const dr::ShadowRef& s, u64 from, u64 len) {
+      refreshed.emplace_back(static_cast<int>(copy_id(s)), from, len);
+    }
+  };
+  BatchFake f;
+  St st;
+  st.heaps = {1, 0};
+  dr::HeapPass pass;
+  const usize key = Fake::host_key(f.host_heap);
+  {
+    const std::lock_guard lock(dr::heap_picks_lock());
+    dr::heap_picks().erase(key);
+  }
+  // Fast pass: only_held copies 3 and 4 are batched in order and never touch
+  // pass.whole; CPU copies 1 (watched) and 2 (unwatched) go through refresh.
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  CK(f.batches.size() == 1u && f.batches[0] == (std::vector<u64>{3, 4}));
+  CK(f.refreshed.size() == 2u);
+  CK(f.refreshed[0] == std::tuple<int, u64, u64>{1, 0x1000, 0x20});
+  CK(f.refreshed[1] == std::tuple<int, u64, u64>{2, 0x2000, 0x20});
+  {
+    const std::lock_guard lock(pass.whole_lock);
+    CK(pass.whole.size() == 1u && pass.whole.contains(2u));
+  }
+
+  // Same frame with pass.frame reset: CPU unwatched copy 2 is still skipped by
+  // pass.whole, CPU watched copy 1 refreshes, and only_held copies are still
+  // batched for the new list.
+  f.id = 2;
+  f.used.clear();
+  pass.frame.store(0);
+  f.refreshed.clear();
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  CK(f.batches.size() == 2u && f.batches[1] == (std::vector<u64>{3, 4}));
+  CK(f.refreshed.size() == 1u && std::get<0>(f.refreshed[0]) == 1);
+
+  // Disabled fast path: drops cached_spans, skips hold_only_held, and falls
+  // back to refresh + pass.whole for every span.
+  f.enable_fast = false;
+  f.id = 3;
+  f.used.clear();
+  f.frame_now = 2;
+  f.refreshed.clear();
+  CK(dr::heap_buffers_by(f, st, pass) == 0xb000u);
+  CK(f.batches.size() == 2u);
+  CK(f.refreshed.size() == 4u);
+  {
+    const std::lock_guard lock(dr::heap_picks_lock());
+    CK(dr::heap_picks().at(key).cached_spans == nullptr);
+    dr::heap_picks().erase(key);
+  }
+}

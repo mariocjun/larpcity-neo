@@ -1231,3 +1231,55 @@ TEST(gpu_descriptor_host_shifts_write_only_a_changed_slot) {
   dh::write_shift(&table, dh::kSlotStridesCount, 4);
   CK(slots.back() == 0);
 }
+
+TEST(gpu_descriptor_host_by_heap_pass_does_not_requeue_buffer_changes) {
+  if (!host_device()) return;
+  const u32 limit_before = ds::view_heap_limit();
+  const u32 title_before = ds::view_title_limit();
+  ds::set_view_heap_limit(0);
+  ds::set_view_title_limit(0);
+  dh::detail::reset();
+  dh::set_host_hooks(with_device());
+  auto heap = dh::HostHeap::make(false, 64);
+  RQ(heap != nullptr);
+  const ob::This title = title_heap(ds::kViews, 64);
+  RQ(title != nullptr);
+  const u64 start = ds::start_of(ds::heap_of(title));
+  const ob::This dev = gpu::device::device();
+  std::array<u32, 14> placed_buffer{};
+  placed_buffer[0] = 1;
+  placed_buffer[4] = 0x1000;
+  std::array<u32, 16> placed_view{};
+  placed_view[1] = 1;
+  placed_view[2] = 0x1688;
+  placed_view[6] = 4;
+  placed_view[7] = 16;
+  placed_view[10] = 0x10000;
+  using PlacedFn = void (*)(ob::This, const std::array<u32, 14>*, const std::array<u32, 16>*, u64);
+  at<PlacedFn>(dev, 70)(dev, &placed_buffer, &placed_view, start + 32);
+  at<PlacedFn>(dev, 70)(dev, &placed_buffer, &placed_view, start + 64);
+  // Title write queues slot 1; draining clears changed_.
+  CK(heap->mirror_by(1, start + 32, dh::By::Write).has_value());
+  CK(heap->buffer_slots() == std::vector<u32>{1});
+  CK(heap->buffer_changes() == std::vector<u32>{1});
+  CK(heap->buffer_changes().empty());
+  // Mirroring from the heap pass makes the view without re-queueing slot 1.
+  CK(heap->mirror_by(1, start + 32, dh::By::HeapPass).has_value());
+  CK(heap->buffer_slots() == std::vector<u32>{1});
+  CK(heap->buffer_changes().empty());
+  // Negative control: By::Draw still records slot 2 in buffer_changes().
+  CK(heap->mirror_by(2, start + 64, dh::By::Draw).has_value());
+  CK(heap->buffer_changes() == std::vector<u32>{2});
+  // Clearing the slot's record and mirroring via By::HeapPass drops it from
+  // buffer_slots() without re-queueing it into buffer_changes().
+  std::memset(reinterpret_cast<void*>(start + 32), 0, 32);
+  CK(!heap->mirror_by(1, start + 32, dh::By::HeapPass).has_value());
+  CK(heap->buffer_slots() == std::vector<u32>{2});
+  CK(heap->buffer_changes().empty());
+  CK(drop_ref(title) == 0);
+  heap.reset();
+  ds::set_view_heap_limit(limit_before);
+  ds::set_view_title_limit(title_before);
+  dh::detail::reset();
+  dh::set_host_hooks({});
+}

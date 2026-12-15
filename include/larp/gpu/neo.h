@@ -52,4 +52,13 @@ using Switch = std::atomic<u8>;
 // once.
 [[nodiscard]] bool opt_out(Switch& cell, std::string_view name, std::string_view label);
 
+// Opt-in fast path for the view heap's per-frame buffer-view pass
+// (LARP_NEO_FAST_HEAP_PASS, default off).
+[[nodiscard]] bool fast_heap_pass_enabled();
+
+namespace detail {
+// Tests: clear the cached LARP_NEO_FAST_HEAP_PASS switch state.
+void reset_fast_heap_pass() noexcept;
+}  // namespace detail
+
 }  // namespace larp::gpu::neo

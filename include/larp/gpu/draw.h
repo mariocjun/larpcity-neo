@@ -707,6 +707,10 @@ struct Picks {
   std::unordered_map<std::pair<u64, u64>, usize, PairHash> by_watch;
   void changed_slots(std::span<const std::pair<u64, u64>> changes, std::vector<u32>& out) const;
   std::unordered_map<usize, Span> spans;
+  // Sorted (copy, from, to) snapshot reused by heap_buffers when
+  // LARP_NEO_FAST_HEAP_PASS is enabled and span membership/bounds are unchanged.
+  bool spans_dirty = true;
+  std::shared_ptr<const std::vector<std::tuple<ShadowRef, u64, u64>>> cached_spans;
   u32 views = 0;
 
   std::optional<Picked> take(u32 slot);

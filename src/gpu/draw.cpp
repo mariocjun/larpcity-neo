@@ -277,6 +277,9 @@ std::optional<Picked> Picks::take(u32 slot) {
     const usize key = reinterpret_cast<usize>(was.copy->shadow.get());
     if (const auto s = spans.find(key); s != spans.end()) {
       Span& span = s->second;
+      const bool had_bounds = !span.from.empty() && !span.to.empty();
+      const u64 min_before = had_bounds ? span.from.begin()->first : 0;
+      const u64 max_before = had_bounds ? span.to.rbegin()->first : 0;
       const std::pair<std::map<u64, u32>*, u64> ends[2] = {{&span.from, was.copy->from}, {&span.to, was.copy->to}};
       for (const auto& [m, k] : ends) {
         if (const auto e = m->find(k); e != m->end()) {
@@ -284,7 +287,12 @@ std::optional<Picked> Picks::take(u32 slot) {
           if (e->second == 0) m->erase(e);
         }
       }
-      if (span.from.empty()) spans.erase(s);
+      if (span.from.empty() || span.to.empty()) {
+        spans.erase(s);
+        spans_dirty = true;
+      } else if (!had_bounds || span.from.begin()->first != min_before || span.to.rbegin()->first != max_before) {
+        spans_dirty = true;
+      }
       views -= 1;
     }
   }
@@ -315,9 +323,16 @@ void Picks::put(u32 slot, Picked picked) {
   if (picked.copy) {
     const usize key = reinterpret_cast<usize>(picked.copy->shadow.get());
     auto [s, fresh] = spans.try_emplace(key);
+    const bool had_bounds = !fresh && !s->second.from.empty() && !s->second.to.empty();
+    const u64 min_before = had_bounds ? s->second.from.begin()->first : 0;
+    const u64 max_before = had_bounds ? s->second.to.rbegin()->first : 0;
     if (fresh) s->second.shadow = picked.copy->shadow;
     s->second.from[picked.copy->from] += 1;
     s->second.to[picked.copy->to] += 1;
+    if (fresh || !had_bounds || s->second.from.begin()->first != min_before ||
+        s->second.to.rbegin()->first != max_before) {
+      spans_dirty = true;
+    }
     views += 1;
   }
   Bucket& bucket = pages[picked.watch.first / kPage];
